@@ -1,0 +1,20 @@
+[package]
+name = "kf-bible"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "kf-bible-compile"
+path = "src/bin/kf-bible-compile.rs"
+
+[dependencies]
+kf-domain.workspace = true
+rkyv.workspace = true
+memmap2.workspace = true
+fst.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

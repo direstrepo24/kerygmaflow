@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kf-domain",
+    "crates/kf-bible",
+    "crates/kf-engine",
+    "crates/kf-audio-stt",
+    "crates/kf-storage",
+    "crates/kf-stage-server",
+    "crates/kf-importer",
+    "crates/kf-llm-router",
+    "crates/kf-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["KerygmaFlow Architecture"]
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+kf-domain = { path = "crates/kf-domain" }
+kf-bible = { path = "crates/kf-bible" }
+kf-engine = { path = "crates/kf-engine" }
+kf-audio-stt = { path = "crates/kf-audio-stt" }
+kf-storage = { path = "crates/kf-storage" }
+kf-stage-server = { path = "crates/kf-stage-server" }
+kf-importer = { path = "crates/kf-importer" }
+kf-llm-router = { path = "crates/kf-llm-router" }
+rkyv = { version = "0.8", features = ["bytecheck"] }
+memmap2 = "0.9"
+fst = "0.4"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.14"
+uniffi = "0.28"

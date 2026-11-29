@@ -1,0 +1,27 @@
+[package]
+name = "kf-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "kf_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+kf-domain.workspace = true
+kf-bible.workspace = true
+kf-engine.workspace = true
+kf-audio-stt.workspace = true
+kf-storage.workspace = true
+kf-stage-server.workspace = true
+kf-importer.workspace = true
+kf-llm-router.workspace = true
+thiserror.workspace = true
+uniffi = { workspace = true, features = ["cli"] }
+
+[dev-dependencies]
+tempfile.workspace = true

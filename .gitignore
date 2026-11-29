@@ -1,0 +1,27 @@
+# macOS
+.DS_Store
+
+# Rust
+target/
+**/*.rs.bk
+
+# Gradle / Kotlin / JVM
+.gradle/
+build/
+**/build/
+*.hprof
+
+# Compiled native binaries & generated FFI artifacts
+*.dylib
+*.so
+*.a
+*.xcframework/
+compose-app/composeApp/src/desktopMain/resources/darwin-aarch64/libkf_ffi.dylib
+compose-app/composeApp/src/desktopMain/kotlin/uniffi/
+
+# Local runtime data & large media/models
+*.kfb
+*.redb
+*.gguf
+*.bin
+kerygma-flow/docs/*.pptx

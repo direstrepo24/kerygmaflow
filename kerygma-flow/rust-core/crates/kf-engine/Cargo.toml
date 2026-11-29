@@ -1,0 +1,12 @@
+[package]
+name = "kf-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kf-domain.workspace = true
+kf-bible.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

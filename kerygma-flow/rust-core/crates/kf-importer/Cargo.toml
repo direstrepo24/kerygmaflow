@@ -1,0 +1,14 @@
+[package]
+name = "kf-importer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kf-domain.workspace = true
+kf-bible.workspace = true
+serde_json.workspace = true
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

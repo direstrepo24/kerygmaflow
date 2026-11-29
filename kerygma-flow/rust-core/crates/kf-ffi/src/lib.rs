@@ -1,0 +1,1274 @@
+//! Ultra-thin UniFFI boundary for KerygmaFlow (Kotlin/JVM, Android, Swift/iOS).
+
+pub mod types;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use kf_audio_stt::{ExternalAudioPipeline, LiveMicHandle, WhisperStt};
+use kf_bible::{build_sample_rvr1960_kfb, BibleStore};
+use kf_domain::{Cue, CueKind, DecisionTrace, Scene, SceneMedia, Sermon, StageDelta, TemplateId, ThemeConfig};
+use kf_engine::{EngineConfig, KerygmaEngine};
+use kf_importer::import_document_with_assets;
+use kf_llm_router::{GemmaRouterHandle, GraphRagContext, RouterAction};
+use kf_stage_server::{StageBroadcastPayload, StageServerHandle, StageVerseDto};
+use kf_storage::KerygmaStorage;
+use thiserror::Error;
+
+pub use types::*;
+
+uniffi::setup_scaffolding!();
+
+#[derive(Debug, Error, uniffi::Error)]
+pub enum FfiError {
+    #[error("Bible error: {msg}")]
+    Bible { msg: String },
+    #[error("Audio/STT error: {msg}")]
+    AudioStt { msg: String },
+    #[error("Storage error: {msg}")]
+    Storage { msg: String },
+    #[error("Stage server error: {msg}")]
+    StageServer { msg: String },
+    #[error("Import error: {msg}")]
+    Import { msg: String },
+    #[error("LLM Router error: {msg}")]
+    LlmRouter { msg: String },
+    #[error("Lock poisoned")]
+    LockPoisoned,
+}
+
+#[derive(Default)]
+struct LiveQueue {
+    last_transcript: Option<String>,
+    pending_traces: Vec<FfiDecisionTrace>,
+}
+
+#[uniffi::export]
+pub fn default_theme_for_template(template_id: FfiTemplateId) -> FfiThemeConfig {
+    ThemeConfig::for_template(template_id.into()).into()
+}
+
+#[derive(uniffi::Object)]
+pub struct KerygmaSession {
+    bibles_dir: PathBuf,
+    assets_dir: PathBuf,
+    bible: Arc<RwLock<Arc<BibleStore>>>,
+    engine: Arc<Mutex<KerygmaEngine<Arc<BibleStore>>>>,
+    storage: Mutex<KerygmaStorage>,
+    stage_server: Arc<Mutex<Option<StageServerHandle>>>,
+    llm_router: Arc<Mutex<Option<GemmaRouterHandle>>>,
+    highlighted_words: Arc<Mutex<Vec<u16>>>,
+    live_mic: Mutex<Option<LiveMicHandle>>,
+    external_audio: Mutex<Option<ExternalAudioPipeline>>,
+    live_queue: Arc<Mutex<LiveQueue>>,
+    started_at: Instant,
+}
+
+#[uniffi::export]
+impl KerygmaSession {
+    /// Creates a live preaching session backed by a zero-copy `.kfb` file (RVR1960 by default)
+    /// and `redb` persistence. Scans the same directory for selectable `.kfb` Bible versions.
+    #[uniffi::constructor]
+    pub fn new_demo(kfb_path: String, hysteresis_ms: u64) -> Result<Arc<Self>, FfiError> {
+        let path = Path::new(&kfb_path);
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            build_sample_rvr1960_kfb(path).map_err(|e| FfiError::Bible { msg: e.to_string() })?;
+        }
+
+        let bibles_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let assets_dir = bibles_dir.join("assets");
+        let _ = std::fs::create_dir_all(&assets_dir);
+
+        let redb_path = bibles_dir.join("kerygma.redb");
+        let storage =
+            KerygmaStorage::open(&redb_path).map_err(|e| FfiError::Storage { msg: e.to_string() })?;
+
+        let bible_store = Arc::new(
+            BibleStore::open(path).map_err(|e| FfiError::Bible { msg: e.to_string() })?,
+        );
+        let mut sermon = build_demo_sermon(&bible_store);
+        if let Ok(Some(saved_theme)) = storage.load_active_theme() {
+            sermon.default_theme = saved_theme;
+        }
+        let _ = storage.save_sermon(&sermon);
+
+        let config = EngineConfig {
+            hysteresis_ms,
+            ..Default::default()
+        };
+        let engine = KerygmaEngine::new(Arc::clone(&bible_store), sermon, config);
+
+        Ok(Arc::new(Self {
+            bibles_dir,
+            assets_dir,
+            bible: Arc::new(RwLock::new(bible_store)),
+            engine: Arc::new(Mutex::new(engine)),
+            storage: Mutex::new(storage),
+            stage_server: Arc::new(Mutex::new(None)),
+            llm_router: Arc::new(Mutex::new(None)),
+            highlighted_words: Arc::new(Mutex::new(Vec::new())),
+            live_mic: Mutex::new(None),
+            external_audio: Mutex::new(None),
+            live_queue: Arc::new(Mutex::new(LiveQueue::default())),
+            started_at: Instant::now(),
+        }))
+    }
+
+    /// Lists available Bible versions (`RVR1960` first by default, plus any other `.kfb` in `bibles_dir`).
+    pub fn list_bible_versions(&self) -> Vec<String> {
+        let mut versions = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&self.bibles_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("kfb") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        if stem != "rvr1960_sample" && stem != "biblia_es" {
+                            versions.push(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let active = self.translation();
+        if !versions.iter().any(|v| v.eq_ignore_ascii_case(&active)) {
+            versions.push(active);
+        }
+        versions.sort_by(|a, b| {
+            let a_def = a.eq_ignore_ascii_case("RVR1960");
+            let b_def = b.eq_ignore_ascii_case("RVR1960");
+            b_def.cmp(&a_def).then_with(|| a.cmp(b))
+        });
+        versions
+    }
+
+    /// Hot-swaps the active zero-copy `.kfb` Bible version (e.g. `RVR1960` <-> `RV1909`)
+    /// and immediately re-broadcasts the active passage to `/stage` WebSocket.
+    pub fn switch_bible_version(&self, version: String) -> Result<String, FfiError> {
+        let candidate = self.bibles_dir.join(format!("{version}.kfb"));
+        if !candidate.exists() {
+            return Err(FfiError::Bible {
+                msg: format!("Version '{version}' not found at {}", candidate.display()),
+            });
+        }
+        let new_store = Arc::new(
+            BibleStore::open(&candidate).map_err(|e| FfiError::Bible { msg: e.to_string() })?,
+        );
+        let label = new_store.translation().to_string();
+        {
+            let mut bguard = self.bible.write().map_err(|_| FfiError::LockPoisoned)?;
+            *bguard = Arc::clone(&new_store);
+        }
+        {
+            let mut engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+            engine.replace_bible(Arc::clone(&new_store));
+            if let Ok(srv_guard) = self.stage_server.lock() {
+                if let Some(srv) = srv_guard.as_ref() {
+                    let hl = self
+                        .highlighted_words
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let payload = build_stage_payload(&new_store, &engine, &hl);
+                    srv.publish(&payload);
+                }
+            }
+        }
+        Ok(label)
+    }
+
+    /// Starts the embedded local `llama-server` (Gemma 3 1B Metal) for Graph-RAG semantic routing.
+    pub fn start_llm_router(&self, model_path: String, port: u16) -> Result<String, FfiError> {
+        let mut guard = self.llm_router.lock().map_err(|_| FfiError::LockPoisoned)?;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(existing.model_name().to_string());
+        }
+        let handle = GemmaRouterHandle::start(&model_path, port)
+            .map_err(|e| FfiError::LlmRouter { msg: e.to_string() })?;
+        let name = handle.model_name().to_string();
+        *guard = Some(handle);
+        Ok(name)
+    }
+
+    pub fn stop_llm_router(&self) -> Result<(), FfiError> {
+        let mut guard = self.llm_router.lock().map_err(|_| FfiError::LockPoisoned)?;
+        if let Some(mut handle) = guard.take() {
+            handle.stop();
+        }
+        Ok(())
+    }
+
+    pub fn is_llm_router_active(&self) -> bool {
+        self.llm_router
+            .lock()
+            .map(|g| g.as_ref().is_some_and(|h| h.is_healthy()))
+            .unwrap_or(false)
+    }
+
+    /// Number of verses currently indexed in the active sermon's CSR subgraph.
+    pub fn sermon_scope_size(&self) -> u32 {
+        self.engine
+            .lock()
+            .map(|e| e.sermon_scope_size() as u32)
+            .unwrap_or(0)
+    }
+
+    /// Starts live offline microphone listening (`rtrb` + VAD + Whisper Metal in Spanish).
+    pub fn start_listening(&self, model_path: String) -> Result<(), FfiError> {
+        let mut mic_guard = self.live_mic.lock().map_err(|_| FfiError::LockPoisoned)?;
+        if mic_guard.is_some() {
+            return Ok(());
+        }
+
+        let stt = WhisperStt::load(&model_path)
+            .map_err(|e| FfiError::AudioStt { msg: e.to_string() })?;
+
+        let bible_lock = Arc::clone(&self.bible);
+        let engine_arc = Arc::clone(&self.engine);
+        let queue_arc = Arc::clone(&self.live_queue);
+        let server_arc = Arc::clone(&self.stage_server);
+        let llm_arc = Arc::clone(&self.llm_router);
+        let hl_arc = Arc::clone(&self.highlighted_words);
+        let started_at = self.started_at;
+
+        let handle = LiveMicHandle::start(stt, move |transcript| {
+            let ts_ms = started_at.elapsed().as_millis() as u64;
+            let trace_opt = process_transcript_with_graph_rag(
+                &bible_lock,
+                &engine_arc,
+                &llm_arc,
+                &hl_arc,
+                &server_arc,
+                &transcript.text,
+                transcript.confidence,
+                ts_ms,
+            );
+            if let Ok(mut q) = queue_arc.lock() {
+                q.last_transcript = Some(transcript.text);
+                if let Some(t) = trace_opt {
+                    q.pending_traces.push(t.into());
+                }
+            }
+        })
+        .map_err(|e| FfiError::AudioStt { msg: e.to_string() })?;
+
+        *mic_guard = Some(handle);
+        Ok(())
+    }
+
+    pub fn stop_listening(&self) -> Result<(), FfiError> {
+        let mut mic_guard = self.live_mic.lock().map_err(|_| FfiError::LockPoisoned)?;
+        if let Some(handle) = mic_guard.take() {
+            handle.stop();
+        }
+        let mut ext_guard = self
+            .external_audio
+            .lock()
+            .map_err(|_| FfiError::LockPoisoned)?;
+        if let Some(handle) = ext_guard.take() {
+            handle.stop();
+        }
+        Ok(())
+    }
+
+    /// Starts the `rtrb` + VAD + Whisper pipeline fed by mobile audio (`AVAudioEngine` / `AudioRecord`).
+    pub fn start_external_audio(
+        &self,
+        model_path: String,
+        source_sample_rate: u32,
+    ) -> Result<(), FfiError> {
+        let mut ext_guard = self
+            .external_audio
+            .lock()
+            .map_err(|_| FfiError::LockPoisoned)?;
+        if ext_guard.is_some() {
+            return Ok(());
+        }
+        let stt = WhisperStt::load(&model_path)
+            .map_err(|e| FfiError::AudioStt { msg: e.to_string() })?;
+
+        let bible_lock = Arc::clone(&self.bible);
+        let engine_arc = Arc::clone(&self.engine);
+        let queue_arc = Arc::clone(&self.live_queue);
+        let server_arc = Arc::clone(&self.stage_server);
+        let hl_arc = Arc::clone(&self.highlighted_words);
+        let started_at = self.started_at;
+
+        let pipeline = ExternalAudioPipeline::start(source_sample_rate, stt, move |transcript| {
+            let ts_ms = started_at.elapsed().as_millis() as u64;
+            let trace_opt = if let Ok(mut eng) = engine_arc.lock() {
+                let tr = eng.ingest_transcript(&transcript.text, transcript.confidence, ts_ms);
+                if let Ok(b) = bible_lock.read() {
+                    sync_highlights_and_broadcast(&b, &eng, &tr, &hl_arc, &server_arc);
+                }
+                Some(tr.into())
+            } else {
+                None
+            };
+            if let Ok(mut q) = queue_arc.lock() {
+                q.last_transcript = Some(transcript.text);
+                if let Some(t) = trace_opt {
+                    q.pending_traces.push(t);
+                }
+            }
+        })
+        .map_err(|e| FfiError::AudioStt { msg: e.to_string() })?;
+
+        *ext_guard = Some(pipeline);
+        Ok(())
+    }
+
+    /// Pushes mono `f32` PCM samples captured by iOS `AVAudioEngine` or Android `AudioRecord` into `rtrb`.
+    pub fn push_external_audio_pcm(&self, samples: Vec<f32>) -> Result<(), FfiError> {
+        let ext_guard = self
+            .external_audio
+            .lock()
+            .map_err(|_| FfiError::LockPoisoned)?;
+        if let Some(pipeline) = ext_guard.as_ref() {
+            pipeline.push_mono_f32(&samples);
+        }
+        Ok(())
+    }
+
+    pub fn is_listening(&self) -> bool {
+        let mic = self.live_mic.lock().map(|g| g.is_some()).unwrap_or(false);
+        let ext = self
+            .external_audio
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        mic || ext
+    }
+
+    /// Non-blocking poll for Compose UI (~30Hz) returning live RMS level, last transcript, and new traces.
+    pub fn poll_live_events(&self) -> Result<FfiLiveSnapshot, FfiError> {
+        let (is_listening, mic_level_rms) = {
+            let guard = self.live_mic.lock().map_err(|_| FfiError::LockPoisoned)?;
+            if let Some(h) = guard.as_ref() {
+                (true, h.current_rms())
+            } else {
+                let ext = self
+                    .external_audio
+                    .lock()
+                    .map_err(|_| FfiError::LockPoisoned)?;
+                match ext.as_ref() {
+                    Some(p) => (true, p.current_rms()),
+                    None => (false, 0.0),
+                }
+            }
+        };
+        let mut q = self.live_queue.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let new_traces = std::mem::take(&mut q.pending_traces);
+        Ok(FfiLiveSnapshot {
+            is_listening,
+            mic_level_rms,
+            last_transcript: q.last_transcript.clone(),
+            new_traces,
+        })
+    }
+
+    pub fn save_theme_preset(&self, name: String, theme: FfiThemeConfig) -> Result<(), FfiError> {
+        let storage = self.storage.lock().map_err(|_| FfiError::LockPoisoned)?;
+        storage
+            .save_theme_preset(&name, &theme.into())
+            .map_err(|e| FfiError::Storage { msg: e.to_string() })
+    }
+
+    pub fn list_theme_presets(&self) -> Result<Vec<FfiThemePreset>, FfiError> {
+        let storage = self.storage.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let list = storage
+            .list_theme_presets()
+            .map_err(|e| FfiError::Storage { msg: e.to_string() })?;
+        Ok(list
+            .into_iter()
+            .map(|(name, theme)| FfiThemePreset {
+                name,
+                theme: theme.into(),
+            })
+            .collect())
+    }
+
+    /// Starts the local Wi-Fi `/stage` WebSocket projection server and returns URL + QR matrix.
+    pub fn start_stage_server(&self, port: u16) -> Result<FfiStageServerInfo, FfiError> {
+        let mut srv_guard = self
+            .stage_server
+            .lock()
+            .map_err(|_| FfiError::LockPoisoned)?;
+        if let Some(existing) = srv_guard.as_ref() {
+            return Ok(server_info_to_ffi(existing.info()));
+        }
+
+        let initial_payload = {
+            let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+            let eng = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+            let hl = self
+                .highlighted_words
+                .lock()
+                .map_err(|_| FfiError::LockPoisoned)?;
+            build_stage_payload(&bible, &eng, &hl)
+        };
+
+        let handle = StageServerHandle::start_with_assets(
+            port,
+            initial_payload,
+            Some(self.assets_dir.clone()),
+        )
+        .map_err(|e| FfiError::StageServer { msg: e.to_string() })?;
+        let ffi_info = server_info_to_ffi(handle.info());
+        *srv_guard = Some(handle);
+        Ok(ffi_info)
+    }
+
+    pub fn stop_stage_server(&self) -> Result<(), FfiError> {
+        let mut srv_guard = self
+            .stage_server
+            .lock()
+            .map_err(|_| FfiError::LockPoisoned)?;
+        if let Some(handle) = srv_guard.take() {
+            handle.stop();
+        }
+        Ok(())
+    }
+
+    pub fn stage_server_info(&self) -> Result<Option<FfiStageServerInfo>, FfiError> {
+        let srv_guard = self
+            .stage_server
+            .lock()
+            .map_err(|_| FfiError::LockPoisoned)?;
+        Ok(srv_guard.as_ref().map(|h| server_info_to_ffi(h.info())))
+    }
+
+    pub fn translation(&self) -> String {
+        self.bible
+            .read()
+            .map(|b| b.translation().to_string())
+            .unwrap_or_else(|_| "RVR1960".to_string())
+    }
+
+    pub fn verse_count(&self) -> u32 {
+        self.bible
+            .read()
+            .map(|b| b.verse_count() as u32)
+            .unwrap_or(0)
+    }
+
+    pub fn ingest_transcript(
+        &self,
+        transcript: String,
+        confidence: f32,
+        timestamp_ms: u64,
+    ) -> Result<FfiDecisionTrace, FfiError> {
+        process_transcript_with_graph_rag(
+            &self.bible,
+            &self.engine,
+            &self.llm_router,
+            &self.highlighted_words,
+            &self.stage_server,
+            &transcript,
+            confidence,
+            timestamp_ms,
+        )
+        .map(Into::into)
+        .ok_or(FfiError::LockPoisoned)
+    }
+
+    pub fn update_theme(
+        &self,
+        theme: FfiThemeConfig,
+        timestamp_ms: u64,
+    ) -> Result<FfiDecisionTrace, FfiError> {
+        let domain_theme: ThemeConfig = theme.into();
+        if let Ok(storage) = self.storage.lock() {
+            let _ = storage.save_active_theme(&domain_theme);
+        }
+        let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+        let mut engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let trace = engine.update_theme(domain_theme, timestamp_ms);
+        sync_highlights_and_broadcast(
+            &bible,
+            &engine,
+            &trace,
+            &self.highlighted_words,
+            &self.stage_server,
+        );
+        Ok(trace.into())
+    }
+
+    pub fn set_freeze(
+        &self,
+        frozen: bool,
+        timestamp_ms: u64,
+    ) -> Result<FfiDecisionTrace, FfiError> {
+        let mut engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        Ok(engine.set_freeze(frozen, timestamp_ms).into())
+    }
+
+    pub fn undo(&self, timestamp_ms: u64) -> Result<Option<FfiDecisionTrace>, FfiError> {
+        let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+        let mut engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let trace = engine.undo(timestamp_ms);
+        if let Some(ref tr) = trace {
+            sync_highlights_and_broadcast(
+                &bible,
+                &engine,
+                tr,
+                &self.highlighted_words,
+                &self.stage_server,
+            );
+        }
+        Ok(trace.map(Into::into))
+    }
+
+    pub fn manual_jump(
+        &self,
+        scene_id: u32,
+        timestamp_ms: u64,
+    ) -> Result<Option<FfiDecisionTrace>, FfiError> {
+        let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+        let mut engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let trace = engine.manual_jump(scene_id, timestamp_ms);
+        if let Some(ref tr) = trace {
+            sync_highlights_and_broadcast(
+                &bible,
+                &engine,
+                tr,
+                &self.highlighted_words,
+                &self.stage_server,
+            );
+        }
+        Ok(trace.map(Into::into))
+    }
+
+    pub fn clear_overlay(&self, timestamp_ms: u64) -> Result<FfiDecisionTrace, FfiError> {
+        let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+        let mut engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let trace = engine.clear_overlay(timestamp_ms);
+        sync_highlights_and_broadcast(
+            &bible,
+            &engine,
+            &trace,
+            &self.highlighted_words,
+            &self.stage_server,
+        );
+        Ok(trace.into())
+    }
+
+    /// Directly projects a verse/range from a manual console query ("Juan 3:16", "Salmos 23:1-4", or text).
+    pub fn manual_project_query(
+        &self,
+        query: String,
+        timestamp_ms: u64,
+    ) -> Result<Option<FfiDecisionTrace>, FfiError> {
+        let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+        let mut engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let trace = engine.manual_project_query(&query, timestamp_ms);
+        if let Some(ref tr) = trace {
+            sync_highlights_and_broadcast(
+                &bible,
+                &engine,
+                tr,
+                &self.highlighted_words,
+                &self.stage_server,
+            );
+        }
+        Ok(trace.map(Into::into))
+    }
+
+    /// Two-tier autocomplete suggestions: presentation/document verses first, then full RVR1960 similarity.
+    pub fn suggest_verses(
+        &self,
+        query: String,
+        limit: u32,
+    ) -> Result<Vec<FfiVerseSuggestion>, FfiError> {
+        let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+        let engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let suggestions = bible.suggest_verses(&query, engine.sermon_scope(), limit as usize);
+        Ok(suggestions
+            .into_iter()
+            .map(|s| FfiVerseSuggestion {
+                start_id: s.start_id,
+                end_id: s.end_id,
+                reference_label: s.reference_label,
+                preview_text: s.preview_text,
+                in_sermon: s.in_sermon,
+            })
+            .collect())
+    }
+
+    /// Projects a specific verse/range chosen from autocomplete suggestions.
+    pub fn project_passage_ids(
+        &self,
+        start_id: u32,
+        end_id: u32,
+        timestamp_ms: u64,
+    ) -> Result<FfiDecisionTrace, FfiError> {
+        let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+        let mut engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let trace = engine.project_passage_ids(start_id, end_id, timestamp_ms);
+        sync_highlights_and_broadcast(
+            &bible,
+            &engine,
+            &trace,
+            &self.highlighted_words,
+            &self.stage_server,
+        );
+        Ok(trace.into())
+    }
+
+    pub fn set_require_intent(&self, required: bool) -> Result<(), FfiError> {
+        let mut engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        engine.set_require_intent_for_idea_match(required);
+        Ok(())
+    }
+
+    pub fn is_require_intent(&self) -> bool {
+        self.engine
+            .lock()
+            .map(|e| e.require_intent_for_idea_match())
+            .unwrap_or(true)
+    }
+
+    /// Imports a `.pptx`, `.docx`, `.md`, or `.txt` sermon outline, indexes all Scripture references,
+    /// persists it to `redb`, and activates it live on stage.
+    pub fn import_sermon_document(
+        &self,
+        file_path: String,
+        timestamp_ms: u64,
+    ) -> Result<FfiDecisionTrace, FfiError> {
+        let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+        let mut sermon =
+            import_document_with_assets(&file_path, &bible, Some(&self.assets_dir))
+                .map_err(|e| FfiError::Import { msg: e.to_string() })?;
+        let mut engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        sermon.default_theme = engine.theme();
+        if let Ok(storage) = self.storage.lock() {
+            let _ = storage.save_sermon(&sermon);
+        }
+        let trace = engine.load_sermon(sermon, timestamp_ms);
+        sync_highlights_and_broadcast(
+            &bible,
+            &engine,
+            &trace,
+            &self.highlighted_words,
+            &self.stage_server,
+        );
+        Ok(trace.into())
+    }
+
+    pub fn get_current_theme(&self) -> Result<FfiThemeConfig, FfiError> {
+        let engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        Ok(engine.theme().into())
+    }
+
+    pub fn get_scenes(&self) -> Result<Vec<FfiSceneSummary>, FfiError> {
+        let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+        let engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let out = engine
+            .sermon()
+            .scenes
+            .iter()
+            .map(|s| {
+                let (media_kind, subtitle, image_path) = match &s.media {
+                    SceneMedia::Blank => ("blank".to_string(), String::new(), None),
+                    SceneMedia::TitleCard { title, subtitle } => (
+                        "title".to_string(),
+                        subtitle.clone().unwrap_or_else(|| title.clone()),
+                        None,
+                    ),
+                    SceneMedia::ImageAsset { asset_key, .. } => (
+                        "image".to_string(),
+                        asset_key.clone(),
+                        Some(self.assets_dir.join(asset_key).to_string_lossy().to_string()),
+                    ),
+                    SceneMedia::Passage {
+                        start_id, end_id, ..
+                    } => (
+                        "passage".to_string(),
+                        format_range_label(&bible, *start_id, *end_id),
+                        None,
+                    ),
+                };
+                FfiSceneSummary {
+                    index: s.index,
+                    title: s.title.clone(),
+                    media_kind,
+                    subtitle,
+                    image_path,
+                }
+            })
+            .collect();
+        Ok(out)
+    }
+
+    /// Hydrates a contiguous O(1) verse slice `[start_id..=end_id]` from `.kfb` for stage display.
+    pub fn get_passage_verses(
+        &self,
+        start_id: u32,
+        end_id: u32,
+    ) -> Result<Vec<FfiVerse>, FfiError> {
+        let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+        let slice = bible
+            .passage_slice(start_id, end_id)
+            .map_err(|e| FfiError::Bible { msg: e.to_string() })?;
+
+        let mut verses = Vec::with_capacity(slice.len());
+        for v in slice {
+            let book_name = bible
+                .book_meta(v.book_id)
+                .map(|b| b.name.as_str().to_string())
+                .unwrap_or_else(|| format!("Libro {}", v.book_id));
+            verses.push(FfiVerse {
+                id: v.id.to_native(),
+                book_name,
+                chapter: v.chapter.to_native(),
+                verse: v.verse.to_native(),
+                text: v.text.as_str().to_string(),
+            });
+        }
+        Ok(verses)
+    }
+}
+
+fn process_transcript_with_graph_rag(
+    bible_lock: &Arc<RwLock<Arc<BibleStore>>>,
+    engine_arc: &Arc<Mutex<KerygmaEngine<Arc<BibleStore>>>>,
+    llm_arc: &Arc<Mutex<Option<GemmaRouterHandle>>>,
+    hl_arc: &Arc<Mutex<Vec<u16>>>,
+    server_arc: &Arc<Mutex<Option<StageServerHandle>>>,
+    transcript: &str,
+    confidence: f32,
+    ts_ms: u64,
+) -> Option<DecisionTrace> {
+    // 1. Fast path (< 2ms pure Rust)
+    let (fast_trace, rag_ctx_opt) = {
+        let bible = bible_lock.read().ok()?;
+        let mut eng = engine_arc.lock().ok()?;
+        let tr = eng.ingest_transcript(transcript, confidence, ts_ms);
+        if tr.reason != kf_domain::DecisionReason::NoMatch {
+            sync_highlights_and_broadcast(&bible, &eng, &tr, hl_arc, server_arc);
+            return Some(tr);
+        }
+
+        // Only invoke Gemma 3 1B Graph-RAG when not frozen and utterance has >= 3 words
+        if eng.is_frozen() || transcript.split_whitespace().count() < 3 {
+            return Some(tr);
+        }
+
+        let cur_idx = eng.current_scene() as usize;
+        let current_slide_title = eng
+            .sermon()
+            .scenes
+            .get(cur_idx)
+            .map(|s| s.title.clone())
+            .unwrap_or_default();
+        let next_scene = eng.sermon().scenes.get(cur_idx + 1);
+        let next_slide_title = next_scene.map(|s| s.title.clone());
+        let next_slide_keywords: Vec<String> = next_scene
+            .map(|s| {
+                s.cues
+                    .iter()
+                    .flat_map(|c| match &c.kind {
+                        CueKind::KeywordSequence(kws) => kws.clone(),
+                        CueKind::TriggerPhrase(p) => vec![p.clone()],
+                        _ => vec![],
+                    })
+                    .take(6)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let active_passage_ref = eng
+            .active_passage()
+            .map(|(s, e)| format_range_label(&bible, s, e));
+
+        let candidate_verses: Vec<String> = bible
+            .suggest_verses(transcript, eng.sermon_scope(), 4)
+            .into_iter()
+            .map(|s| format!("{}: {}", s.reference_label, s.preview_text))
+            .collect();
+
+        (
+            tr,
+            Some(GraphRagContext {
+                utterance: transcript.to_string(),
+                current_slide_title,
+                next_slide_title,
+                next_slide_keywords,
+                active_passage_ref,
+                candidate_verses,
+            }),
+        )
+    };
+
+    // 2. Semantic Graph-RAG path (embedded Gemma 3 1B via llama-server on Metal GPU)
+    let Some(ctx) = rag_ctx_opt else {
+        return Some(fast_trace);
+    };
+    let action = {
+        let guard = llm_arc.lock().ok()?;
+        let Some(router) = guard.as_ref() else {
+            return Some(fast_trace);
+        };
+        match router.classify_intent(&ctx) {
+            Ok(act) => {
+                eprintln!("[kf-llm-router] action={act:?}");
+                act
+            }
+            Err(e) => {
+                eprintln!("[kf-llm-router] err={e}");
+                return Some(fast_trace);
+            }
+        }
+    };
+
+    if action == RouterAction::None {
+        return Some(fast_trace);
+    }
+
+    let bible = bible_lock.read().ok()?;
+    let mut eng = engine_arc.lock().ok()?;
+    let cur = eng.current_scene();
+    let routed_trace = match action {
+        RouterAction::NextSlide => eng.manual_jump(cur + 1, ts_ms),
+        RouterAction::PrevSlide => {
+            if cur > 0 {
+                eng.manual_jump(cur - 1, ts_ms)
+            } else {
+                None
+            }
+        }
+        RouterAction::ReturnToSlide => Some(eng.clear_overlay(ts_ms)),
+        RouterAction::ProjectVerse { reference } => eng.manual_project_query(&reference, ts_ms),
+        RouterAction::HighlightWord { word } => Some(eng.ingest_transcript(
+            &format!("observemos la palabra {word}"),
+            0.95,
+            ts_ms,
+        )),
+        RouterAction::None => None,
+    };
+
+    if let Some(tr) = routed_trace {
+        sync_highlights_and_broadcast(&bible, &eng, &tr, hl_arc, server_arc);
+        Some(tr)
+    } else {
+        Some(fast_trace)
+    }
+}
+
+fn server_info_to_ffi(info: &kf_stage_server::StageServerInfo) -> FfiStageServerInfo {
+    FfiStageServerInfo {
+        url: info.url.clone(),
+        port: info.port,
+        qr_size: info.qr_size,
+        qr_modules: info.qr_modules.clone(),
+    }
+}
+
+fn sync_highlights_and_broadcast(
+    bible: &BibleStore,
+    engine: &KerygmaEngine<Arc<BibleStore>>,
+    trace: &DecisionTrace,
+    highlights: &Arc<Mutex<Vec<u16>>>,
+    stage_server: &Arc<Mutex<Option<StageServerHandle>>>,
+) {
+    if trace.deltas.is_empty() {
+        return;
+    }
+    let hl_snapshot = {
+        let mut hl = match highlights.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        for delta in &trace.deltas {
+            match delta {
+                StageDelta::JumpToScene(_)
+                | StageDelta::ShowPassage { .. }
+                | StageDelta::ClearOverlay => hl.clear(),
+                StageDelta::HighlightWord(w) => {
+                    if !hl.contains(w) {
+                        hl.push(*w);
+                    }
+                }
+                StageDelta::UpdateTheme(_) | StageDelta::Freeze(_) => {}
+            }
+        }
+        hl.clone()
+    };
+
+    if let Ok(guard) = stage_server.lock() {
+        if let Some(srv) = guard.as_ref() {
+            let payload = build_stage_payload(bible, engine, &hl_snapshot);
+            srv.publish(&payload);
+        }
+    }
+}
+
+fn build_stage_payload(
+    bible: &BibleStore,
+    engine: &KerygmaEngine<Arc<BibleStore>>,
+    highlighted_words: &[u16],
+) -> StageBroadcastPayload {
+    let scene = engine.sermon().scenes.get(engine.current_scene() as usize);
+    let scene_title = scene
+        .map(|s| s.title.clone())
+        .unwrap_or_else(|| "KerygmaFlow".to_string());
+    let scene_subtitle = scene
+        .map(|s| match &s.media {
+            SceneMedia::TitleCard { subtitle, .. } => subtitle.clone().unwrap_or_default(),
+            SceneMedia::Passage {
+                start_id, end_id, ..
+            } => format_range_label(bible, *start_id, *end_id),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
+
+    let (passage_ref, verses) = match engine.active_passage() {
+        Some((s, e)) => {
+            let vlist = bible
+                .passage_slice(s, e)
+                .map(|slice| {
+                    slice
+                        .iter()
+                        .map(|v| StageVerseDto {
+                            verse: v.verse.to_native(),
+                            text: v.text.as_str().to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            (Some(format_range_label(bible, s, e)), vlist)
+        }
+        None => (None, Vec::new()),
+    };
+
+    let image_url = scene.and_then(|s| match &s.media {
+        SceneMedia::ImageAsset { asset_key, .. } => Some(format!("/assets/{asset_key}")),
+        _ => None,
+    });
+
+    StageBroadcastPayload {
+        translation: bible.translation().to_string(),
+        scene_title,
+        scene_subtitle,
+        image_url,
+        passage_ref,
+        verses,
+        highlighted_words: highlighted_words.to_vec(),
+        theme: engine.theme(),
+    }
+}
+
+fn format_range_label(bible: &BibleStore, start_id: u32, end_id: u32) -> String {
+    let Some(first) = bible.verse(start_id) else {
+        return String::new();
+    };
+    let book = bible
+        .book_meta(first.book_id)
+        .map(|b| b.name.as_str())
+        .unwrap_or("Escritura");
+    let ch = first.chapter.to_native();
+    let v1 = first.verse.to_native();
+    if start_id == end_id {
+        format!("{book} {ch}:{v1}")
+    } else if let Some(last) = bible.verse(end_id) {
+        format!("{book} {ch}:{v1}-{}", last.verse.to_native())
+    } else {
+        format!("{book} {ch}:{v1}")
+    }
+}
+
+fn build_demo_sermon(store: &BibleStore) -> Sermon {
+    let eph_22 = store.find_verse_id(49, 1, 22).unwrap_or(0);
+    let eph_23 = store.find_verse_id(49, 1, 23).unwrap_or(0);
+    let ps_23_1 = store.find_verse_id(19, 23, 1).unwrap_or(0);
+    let ps_23_4 = store.find_verse_id(19, 23, 4).unwrap_or(0);
+    let jn_3_16 = store.find_verse_id(43, 3, 16).unwrap_or(0);
+
+    Sermon {
+        id: "demo-kerygma-01".to_string(),
+        title: "Cristo, Cabeza y Pastor".to_string(),
+        speaker: "KerygmaFlow Demo".to_string(),
+        default_theme: ThemeConfig::for_template(TemplateId::CinematicStory),
+        scenes: vec![
+            Scene {
+                index: 0,
+                title: "Portada: Cristo, Cabeza y Pastor".to_string(),
+                media: SceneMedia::TitleCard {
+                    title: "Cristo, Cabeza y Pastor".to_string(),
+                    subtitle: Some("Efesios 1:22-23 · Salmos 23".to_string()),
+                },
+                cues: vec![],
+            },
+            Scene {
+                index: 1,
+                title: "Efesios 1:22-23 (Autoridad de Cristo)".to_string(),
+                media: SceneMedia::Passage {
+                    start_id: eph_22,
+                    end_id: eph_23,
+                    keywords: vec![],
+                },
+                cues: vec![Cue {
+                    id: 1,
+                    kind: CueKind::ScriptureRef {
+                        start_id: eph_22,
+                        end_id: eph_23,
+                    },
+                    min_confidence: 0.75,
+                }],
+            },
+            Scene {
+                index: 2,
+                title: "Salmos 23:1-4 (Porción Expositiva)".to_string(),
+                media: SceneMedia::Passage {
+                    start_id: ps_23_1,
+                    end_id: ps_23_4,
+                    keywords: vec![],
+                },
+                cues: vec![Cue {
+                    id: 2,
+                    kind: CueKind::TriggerPhrase("el señor es nuestro pastor".to_string()),
+                    min_confidence: 0.70,
+                }],
+            },
+            Scene {
+                index: 3,
+                title: "Llamado Final: Juan 3:16".to_string(),
+                media: SceneMedia::Passage {
+                    start_id: jn_3_16,
+                    end_id: jn_3_16,
+                    keywords: vec![],
+                },
+                cues: vec![Cue {
+                    id: 3,
+                    kind: CueKind::TriggerPhrase("porque de tal manera".to_string()),
+                    min_confidence: 0.75,
+                }],
+            },
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn ffi_session_roundtrip_projects_persists_and_serves_stage() {
+        let dir = tempdir().unwrap();
+        let kfb = dir.path().join("rvr1960.kfb");
+        let kfb_str = kfb.to_string_lossy().to_string();
+
+        {
+            let session = KerygmaSession::new_demo(kfb_str.clone(), 0).unwrap();
+            assert_eq!(session.translation(), "RVR1960");
+            assert_eq!(session.verse_count(), 30);
+
+            // Start Wi-Fi stage server on ephemeral port 0
+            let info = session.start_stage_server(0).unwrap();
+            assert!(info.url.ends_with("/stage"));
+            assert!(info.qr_size >= 21);
+
+            let trace = session
+                .ingest_transcript(
+                    "Efesios uno del veintidós al veintitrés".to_string(),
+                    0.95,
+                    1_000,
+                )
+                .unwrap();
+            assert_eq!(trace.reason, FfiDecisionReason::SceneAdvanced);
+
+            let editorial = default_theme_for_template(FfiTemplateId::ExpositoryEditorial);
+            session.update_theme(editorial, 1_200).unwrap();
+            session
+                .save_theme_preset("Culto Dominical".to_string(), editorial)
+                .unwrap();
+
+            session.stop_stage_server().unwrap();
+        }
+
+        // Reopen session and verify redb restored active theme + preset
+        let reopened = KerygmaSession::new_demo(kfb_str, 0).unwrap();
+        assert_eq!(
+            reopened.get_current_theme().unwrap().template_id,
+            FfiTemplateId::ExpositoryEditorial
+        );
+        let presets = reopened.list_theme_presets().unwrap();
+        assert_eq!(presets.len(), 1);
+        assert_eq!(presets[0].name, "Culto Dominical");
+    }
+
+    #[test]
+    fn e2e_pptx_import_graph_scope_and_bible_version_switch() {
+        let dir = tempdir().unwrap();
+        let rvr1960_path = dir.path().join("RVR1960.kfb");
+        let rv1909_path = dir.path().join("RV1909.kfb");
+        build_sample_rvr1960_kfb(&rvr1960_path).unwrap();
+        // Build a second selectable version ("RV1909.kfb") in the same folder
+        std::fs::copy(&rvr1960_path, &rv1909_path).unwrap();
+
+        let session =
+            KerygmaSession::new_demo(rvr1960_path.to_string_lossy().to_string(), 0).unwrap();
+
+        // 1. Default Bible version is RVR1960 and both versions are listed
+        assert_eq!(session.translation(), "RVR1960");
+        let versions = session.list_bible_versions();
+        assert_eq!(versions[0], "RVR1960");
+        assert!(versions.contains(&"RV1909".to_string()));
+
+        // 2. Import a Markdown/document sermon with Efesios 1:22-23 + Salmos 23:1-4
+        let md_path = dir.path().join("sermon_e2e.md");
+        std::fs::write(
+            &md_path,
+            "# Portada: El Señor es nuestra cabeza\nIntroducción\n\n## Autoridad de Cristo\nEfesios 1:22-23\n\n## El Buen Pastor\nSalmos 23:1-4\n",
+        )
+        .unwrap();
+        session
+            .import_sermon_document(md_path.to_string_lossy().to_string(), 100)
+            .unwrap();
+        assert_eq!(session.get_scenes().unwrap().len(), 3);
+        assert!(session.sermon_scope_size() >= 6);
+
+        // 3. Spoken idea from the sermon's CSR subgraph (WITHOUT explicit citation or intent trigger!)
+        // matches Efesios 1:22 inside the sermon's subgraph and advances scene 0 -> 1.
+        let idea_trace = session
+            .ingest_transcript(
+                "sometió todas las cosas bajo sus pies cabeza iglesia".to_string(),
+                0.93,
+                500,
+            )
+            .unwrap();
+        assert_eq!(idea_trace.reason, FfiDecisionReason::SceneAdvanced);
+        assert_eq!(idea_trace.scene_after, 1);
+
+        // 4. Spontaneous quote outside sermon subgraph WITH intent trigger -> infers Juan 3:16
+        let jn_trace = session
+            .ingest_transcript(
+                "en la escritura dice que tanto amó Dios al mundo".to_string(),
+                0.94,
+                1_500,
+            )
+            .unwrap();
+        assert_eq!(jn_trace.reason, FfiDecisionReason::PassageProjected);
+
+        // 5. Switch Bible version live to RV1909 and verify switch succeeds
+        let switched = session.switch_bible_version("RV1909".to_string()).unwrap();
+        assert!(!switched.is_empty());
+    }
+
+    #[test]
+    fn e2e_real_notebooklm_pptx_spirit_soul_body_and_voice_navigation() {
+        let pptx = PathBuf::from(
+            "/Users/didierrestrepo/dev/fluidtalks/kerygma-flow/docs/En_el_Poder_de_Su_Fuerza_(5).pptx",
+        );
+        let home = std::env::var("HOME").unwrap_or_default();
+        let rvr1960 = PathBuf::from(&home).join(".kerygmaflow/bibles/RVR1960.kfb");
+        if !pptx.exists() || !rvr1960.exists() {
+            return;
+        }
+
+        let session =
+            KerygmaSession::new_demo(rvr1960.to_string_lossy().to_string(), 0).unwrap();
+        session
+            .import_sermon_document(pptx.to_string_lossy().to_string(), 100)
+            .unwrap();
+
+        let scenes = session.get_scenes().unwrap();
+        assert!(scenes.len() >= 2, "Expected multiple slides from NotebookLM PPTX");
+        println!("Imported {} NotebookLM slides; first='{}'", scenes.len(), scenes[0].title);
+
+        // 0. Vague phrase ("la escritura dice que somos...") must NOT project a random wrong verse!
+        let vague = session
+            .ingest_transcript(
+                "la escritura dice que somos hijos y estamos aquí".to_string(),
+                0.94,
+                500,
+            )
+            .unwrap();
+        assert_eq!(vague.reason, FfiDecisionReason::NoMatch);
+
+        // 1. Spontaneous quote: "La biblia dice que somos espíritu, alma y cuerpo" -> 1 Tesalonicenses 5:23
+        let tr = session
+            .ingest_transcript(
+                "La biblia dice que somos espíritu, alma y cuerpo".to_string(),
+                0.94,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(tr.reason, FfiDecisionReason::PassageProjected);
+        let Some(FfiStageDelta::ShowPassage { start_id, end_id }) = tr.deltas.first() else {
+            panic!("Expected ShowPassage delta, got {:?}", tr.deltas);
+        };
+        let verses = session.get_passage_verses(*start_id, *end_id).unwrap();
+        println!(
+            "Projected: {} {}:{} | {}",
+            verses[0].book_name, verses[0].chapter, verses[0].verse, verses[0].text
+        );
+        assert_eq!(verses[0].book_name, "1 Tesalonicenses");
+        assert_eq!(verses[0].chapter, 5);
+        assert_eq!(verses[0].verse, 23);
+
+        // 1b. Explicit citation correction ("primera de Tesalonicenses 5:23" -> "Efesios 6:10") ALWAYS switches immediately!
+        let corr = session
+            .ingest_transcript("Efesios seis diez".to_string(), 0.95, 1_500)
+            .unwrap();
+        assert_eq!(corr.reason, FfiDecisionReason::PassageProjected);
+        let Some(FfiStageDelta::ShowPassage { start_id: cs, end_id: ce }) = corr.deltas.first() else {
+            panic!("Expected ShowPassage on explicit correction");
+        };
+        let corr_verses = session.get_passage_verses(*cs, *ce).unwrap();
+        assert_eq!(corr_verses[0].book_name, "Efesios");
+        assert_eq!(corr_verses[0].chapter, 6);
+        assert_eq!(corr_verses[0].verse, 10);
+
+        // 2. Voice commands "siguiente" & "a continuación" -> clear verse overlay and advance slides (< 1ms)
+        let next_tr = session
+            .ingest_transcript("siguiente".to_string(), 0.95, 2_000)
+            .unwrap();
+        assert_eq!(next_tr.reason, FfiDecisionReason::SceneAdvanced);
+        assert_eq!(next_tr.scene_after, 1);
+
+        let next2_tr = session
+            .ingest_transcript("a continuación".to_string(), 0.95, 3_000)
+            .unwrap();
+        assert_eq!(next2_tr.reason, FfiDecisionReason::SceneAdvanced);
+        assert_eq!(next2_tr.scene_after, 2);
+
+        // 3. Live Gemma 3 1B Metal Graph-RAG test (when gemma-3-1b-it-Q4_K_M.gguf is installed)
+        let gemma_model = PathBuf::from(&home).join(".kerygmaflow/models/gemma-3-1b-it-Q4_K_M.gguf");
+        if gemma_model.exists() {
+            if let Ok(name) =
+                session.start_llm_router(gemma_model.to_string_lossy().to_string(), 8789)
+            {
+                println!("Gemma Graph-RAG router online: {name}");
+                let t0 = Instant::now();
+                let rag_tr = session
+                    .ingest_transcript("porque tanto amó Dios".to_string(), 0.94, 5_000)
+                    .unwrap();
+                let ms = t0.elapsed().as_millis();
+                println!("Gemma Graph-RAG [{ms} ms] -> {:?} {:?}", rag_tr.reason, rag_tr.deltas);
+                let Some(FfiStageDelta::ShowPassage { start_id, end_id }) = rag_tr.deltas.first()
+                else {
+                    let _ = session.stop_llm_router();
+                    panic!("Expected Gemma 3 1B to infer Juan 3:16, got {:?}", rag_tr);
+                };
+                let vs = session.get_passage_verses(*start_id, *end_id).unwrap();
+                println!(
+                    "Gemma projected: {} {}:{} | {}",
+                    vs[0].book_name, vs[0].chapter, vs[0].verse, vs[0].text
+                );
+                assert_eq!(vs[0].book_name, "Juan");
+                assert_eq!(vs[0].chapter, 3);
+                assert_eq!(vs[0].verse, 16);
+                let _ = session.stop_llm_router();
+            }
+        }
+    }
+}
