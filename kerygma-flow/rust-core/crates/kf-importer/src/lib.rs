@@ -487,14 +487,16 @@ fn sanitize_slug(s: &str) -> String {
 fn extract_distinctive_keywords(title: &str, body: &str) -> Vec<String> {
     const STOP: &[&str] = &[
         "para", "como", "pero", "todo", "toda", "todos", "todas", "porque", "sobre", "este",
-        "esta", "diapositiva", "donde", "cuando", "quien", "entre",
+        "esta", "diapositiva", "donde", "cuando", "quien", "entre", "dios", "cristo", "jesus",
+        "senor", "nuestro", "nuestra", "sino", "contra", "hacia", "desde", "hasta", "tambien",
+        "puede", "somos", "tiene", "tienen", "hacer", "decir", "dice", "rvr1960", "notebooklm",
     ];
     let combined = format!("{title} {body}");
     let mut out = Vec::new();
     for tok in tokenize_spanish(&combined) {
         if tok.len() >= 4 && !STOP.contains(&tok.as_str()) && !out.contains(&tok) {
             out.push(tok);
-            if out.len() >= 3 {
+            if out.len() >= 10 {
                 break;
             }
         }

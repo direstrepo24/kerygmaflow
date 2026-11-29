@@ -342,19 +342,60 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
             }
         }
 
-        // 2. No-spoiler guard: block implicit phrases (`TriggerPhrase` / `KeywordSequence`)
-        //    belonging to future scenes (> N + 1), NEVER block an explicit spoken Bible citation!
-        if parsed_ref.is_none() {
+        // 2. Smart forward slide matching vs No-spoiler guard:
+        //    - In multi-slide PPTX presentations (`scenes.len() >= 5` with `ImageAsset` slides),
+        //      preachers sometimes skip or reorder a slide. If a future `ImageAsset` slide has a
+        //      STRONG distinctive match (>= 3 unique slide keywords, literal `TriggerPhrase`, or
+        //      exact `ScriptureRef`), advance cleanly forward to it instead of getting permanently
+        //      stuck on an earlier slide!
+        //    - Otherwise (smaller scripts / Passage scenes / weak overlaps), enforce strict No-Spoiler.
+        if parsed_ref.is_none() || self.sermon.scenes.len() >= 5 {
+            let mut best_future_pptx: Option<(SceneId, usize)> = None;
+            let mut spoiler_hit = false;
+
             for future_scene in self.sermon.scenes.iter().skip(next_idx + 1) {
-                if cues_match(&future_scene.cues, &norm, &tokens, None, confidence) {
-                    self.recent_chunks.clear();
-                    return self.record(
-                        timestamp_ms,
-                        scene_before,
-                        DecisionReason::SpoilerBlocked,
-                        Vec::new(),
+                if matches!(future_scene.media, SceneMedia::ImageAsset { .. })
+                    && self.sermon.scenes.len() >= 5
+                {
+                    let strength = strong_slide_match_score(
+                        &future_scene.cues,
+                        &norm,
+                        &tokens,
+                        parsed_ref,
+                        confidence,
                     );
+                    if strength >= 3
+                        && best_future_pptx.map_or(true, |(_, bs)| strength > bs)
+                    {
+                        best_future_pptx = Some((future_scene.index, strength));
+                    }
+                } else if parsed_ref.is_none()
+                    && cues_match(&future_scene.cues, &norm, &tokens, None, confidence)
+                {
+                    spoiler_hit = true;
                 }
+            }
+
+            if let Some((target_scene, _)) = best_future_pptx {
+                self.pending = None;
+                self.recent_chunks.clear();
+                let deltas = self.commit_scene(target_scene);
+                return self.record(
+                    timestamp_ms,
+                    scene_before,
+                    DecisionReason::SceneAdvanced,
+                    deltas,
+                );
+            }
+
+            if spoiler_hit {
+                self.recent_chunks.clear();
+                return self.record(
+                    timestamp_ms,
+                    scene_before,
+                    DecisionReason::SpoilerBlocked,
+                    Vec::new(),
+                );
             }
         }
 
@@ -480,8 +521,28 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
         };
 
         if let Some((matched_verse_id, hits, from_sermon_scope)) = lexical_match {
-            // In sermon-subgraph mode, require >= 2 hits (or intent trigger); in global mode, require intent or >= 4 hits.
-            if from_sermon_scope || allow_global_search || hits >= 4 {
+            // Anti-jitter guard: when the preacher is just reading the current slide's own title
+            // (e.g. "En el Poder de Su Fuerza" on Slide 1) without an explicit intent trigger,
+            // do NOT cover the cover slide with a spontaneous verse overlay!
+            let is_current_title_echo = !has_intent
+                && self
+                    .sermon
+                    .scenes
+                    .get(self.current_scene as usize)
+                    .is_some_and(|s| {
+                        let t_norm = normalize_spanish(&s.title);
+                        !t_norm.is_empty() && (t_norm == norm || t_norm.contains(&norm))
+                    });
+            // In sermon-subgraph mode, require >= 3 hits without intent (or >= 2 with explicit intent);
+            // in global mode, require explicit intent or >= 4 hits.
+            let enough_evidence = if has_intent {
+                hits >= 2
+            } else if from_sermon_scope {
+                hits >= 3 || (self.bible.borrow().verse_count() < 500 && hits >= 2)
+            } else {
+                hits >= 4
+            };
+            if !is_current_title_echo && enough_evidence && (from_sermon_scope || allow_global_search) {
                 // Only block as spoiler when NOT explicitly requested via intent trigger.
                 let is_future_spoiler = !has_intent
                     && self
@@ -882,6 +943,47 @@ pub fn extract_intent_clause(norm_text: &str) -> Option<&str> {
         }
     }
     None
+}
+
+fn strong_slide_match_score(
+    cues: &[Cue],
+    norm_transcript: &str,
+    tokens: &[String],
+    parsed_ref: Option<(VerseId, VerseId)>,
+    confidence: f32,
+) -> usize {
+    let mut best = 0usize;
+    for cue in cues {
+        if confidence < cue.min_confidence {
+            continue;
+        }
+        match &cue.kind {
+            CueKind::ScriptureRef { start_id, end_id } => {
+                if parsed_ref == Some((*start_id, *end_id)) {
+                    best = best.max(5);
+                }
+            }
+            CueKind::TriggerPhrase(phrase) => {
+                let norm_phrase = normalize_spanish(phrase);
+                if norm_phrase.split_whitespace().count() >= 3
+                    && norm_transcript.contains(&norm_phrase)
+                {
+                    best = best.max(4);
+                }
+            }
+            CueKind::KeywordSequence(kws) => {
+                let matched_count = kws
+                    .iter()
+                    .filter(|kw| {
+                        let norm_kw = normalize_spanish(kw);
+                        tokens.iter().any(|t| *t == norm_kw)
+                    })
+                    .count();
+                best = best.max(matched_count);
+            }
+        }
+    }
+    best
 }
 
 fn cues_match(
