@@ -18,7 +18,7 @@ fn main() -> impl std::process::Termination {
             title: "KerygmaFlow — Assistant (Native nsh)".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: "com.example.kerygmaflow".to_owned(),
-            size: (920, 660),
+            size: (1120, 720),
             ..Default::default()
         },
     )

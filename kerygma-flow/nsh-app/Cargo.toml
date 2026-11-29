@@ -10,6 +10,7 @@ publish = false
 nsh-core = "0.7.2"
 nsh-base = "0.7.2"
 env_logger = "0.11"
+kf-ffi = { path = "../rust-core/crates/kf-ffi" }
 kf-domain = { path = "../rust-core/crates/kf-domain" }
 kf-bible = { path = "../rust-core/crates/kf-bible" }
 kf-llm-router = { path = "../rust-core/crates/kf-llm-router" }

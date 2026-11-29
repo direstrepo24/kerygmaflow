@@ -222,6 +222,21 @@ impl BibleStore {
         tokens: &[String],
         scope: Option<&std::collections::BTreeSet<u32>>,
     ) -> Option<(u32, usize)> {
+        self.retrieve_top_candidates_in_scope(tokens, scope, 1)
+            .into_iter()
+            .next()
+            .map(|(vid, hits, _)| (vid, hits))
+    }
+
+    /// Returns the top-K `(verse_id, distinct_term_hits, final_score)` candidates ranked by
+    /// FST TF-IDF + biblical synonyms + prefix-stem + phrase proximity/order.
+    /// Used both for deterministic <1ms Graph-RAG resolution and to ground Gemma 3 1B reranking.
+    pub fn retrieve_top_candidates_in_scope(
+        &self,
+        tokens: &[String],
+        scope: Option<&std::collections::BTreeSet<u32>>,
+        top_k: usize,
+    ) -> Vec<(u32, usize, f32)> {
         const STOPWORDS: &[&str] = &[
             "para", "como", "pero", "todo", "toda", "todos", "todas", "porque", "sobre", "este",
             "esta", "estos", "estas", "entre", "cuando", "donde", "quien", "cual", "tambien",
@@ -272,7 +287,7 @@ impl BibleStore {
         }
 
         if query_terms.len() < 2 {
-            return None;
+            return Vec::new();
         }
 
         let total_verses = (self.verse_count().max(1)) as f32;
@@ -349,7 +364,7 @@ impl BibleStore {
             .collect();
 
         if candidates.is_empty() {
-            return None;
+            return Vec::new();
         }
 
         // Take top-24 by (hits, idf) and rerank using exact phrase proximity & order inside the verse.
@@ -359,7 +374,7 @@ impl BibleStore {
         });
         candidates.truncate(24);
 
-        let mut best: Option<(u32, usize, f32)> = None;
+        let mut ranked: Vec<(u32, usize, f32)> = Vec::with_capacity(candidates.len());
         for (vid, hits, idf_score) in candidates {
             let Some(vrec) = self.verse(vid) else {
                 continue;
@@ -391,13 +406,16 @@ impl BibleStore {
             // Favor concise, high-density matches (normalized by verse length).
             let density = (hits as f32) / (v_tokens.len().max(6) as f32);
             let final_score = idf_score + bonus + density * 4.0;
-
-            if best.map_or(true, |(_, _, bs)| final_score > bs) {
-                best = Some((vid, hits, final_score));
-            }
+            ranked.push((vid, hits, final_score));
         }
 
-        best.map(|(vid, hits, _)| (vid, hits))
+        ranked.sort_by(|a, b| {
+            b.2.partial_cmp(&a.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.cmp(&a.1))
+        });
+        ranked.truncate(top_k.max(1));
+        ranked
     }
 
     /// Two-tier autocomplete suggestions for the preacher console search bar:

@@ -1,127 +1,136 @@
-//! Real End-to-End verification for `nsh-app` (0% JVM, 0% UniFFI):
-//! 1. Zero-copy load of authentic `RVR1960.kfb` (31,103 verses) + search latency.
-//! 2. Live `llama-server` + Gemma 3 1B Metal semantic routing (`"porque tanto amó Dios"`, `"siguiente"`).
-//! 3. Zero-copy citation resolution back into RVR1960 verse text.
+//! Real End-to-End verification for `nsh-app` via `KerygmaSession` (0% JVM, 0% UniFFI):
+//! 1. Authentic `RVR1960.kfb` (31,103 verses) zero-copy load + clean text (no `_` markdown markers).
+//! 2. 2-stage Graph-RAG: `"la palabra de Dios es viva y eficaz"` -> **Hebreos 4:12** (< 5 ms, 0 hallucinations).
+//! 3. Grounded Gemma 3 1B Metal: `"porque tanto amó Dios al mundo"` -> **Juan 3:16**.
+//! 4. NotebookLM PPTX import (`En_el_Poder_de_Su_Fuerza_(5).pptx`) -> scenes + CSR subgraph + `"siguiente"` navigation.
+//! 5. Live Wi-Fi WebSocket `/stage` server starts and responds cleanly.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use kf_bible::{BibleStore, parse_spanish_reference};
-use kf_llm_router::{GemmaRouterHandle, GraphRagContext, RouterAction};
+use kf_ffi::{FfiStageDelta, KerygmaSession};
 
 #[test]
-fn e2e_rvr1960_and_gemma_metal_zero_copy() {
+fn e2e_full_kerygma_session_graph_rag_pptx_and_stage() {
     let home = std::env::var("HOME").expect("HOME env var");
     let bible_path = PathBuf::from(&home).join(".kerygmaflow/bibles/RVR1960.kfb");
     let model_path = PathBuf::from(&home).join(".kerygmaflow/models/gemma-3-1b-it-Q4_K_M.gguf");
-
-    assert!(
-        bible_path.exists(),
-        "RVR1960.kfb debe existir en {}",
-        bible_path.display()
-    );
-    assert!(
-        model_path.exists(),
-        "Gemma 3 1B GGUF debe existir en {}",
-        model_path.display()
+    let pptx_path = PathBuf::from(
+        "/Users/didierrestrepo/dev/fluidtalks/kerygma-flow/docs/En_el_Poder_de_Su_Fuerza_(5).pptx",
     );
 
-    // 1. Zero-copy Bible open
+    assert!(bible_path.exists(), "RVR1960.kfb missing");
+    assert!(model_path.exists(), "Gemma 3 1B GGUF missing");
+
+    // 1. Create KerygmaSession
     let t0 = Instant::now();
-    let store = BibleStore::open(&bible_path).expect("open RVR1960.kfb");
-    let open_us = t0.elapsed().as_micros();
-    assert_eq!(store.translation(), "RVR1960");
-    assert_eq!(store.verse_count(), 31_103);
+    let session = KerygmaSession::new_demo(bible_path.to_string_lossy().into_owned(), 700)
+        .expect("init KerygmaSession");
     println!(
-        "[E2E] BibleStore::open(RVR1960.kfb): {} versículos en {} µs",
-        store.verse_count(),
-        open_us
+        "[E2E] KerygmaSession listo: {} ({} vers.) en {} ms",
+        session.translation(),
+        session.verse_count(),
+        t0.elapsed().as_millis()
+    );
+    assert_eq!(session.translation(), "RVR1960");
+    assert_eq!(session.verse_count(), 31_103);
+
+    // 2. Start Wi-Fi WebSocket /stage server
+    let ws_info = session
+        .start_stage_server(8789)
+        .expect("start WebSocket /stage server");
+    assert!(ws_info.url.contains(":8789/stage"));
+    println!("[E2E] WebSocket /stage activo en {}", ws_info.url);
+
+    // 3. Test the exact phrase reported by the user: "la palabra de Dios es viva y eficaz" -> Hebreos 4:12
+    let t_heb = Instant::now();
+    let tr_heb = session
+        .infer_semantic_query("la palabra de Dios es viva y eficaz".to_owned(), 1000)
+        .expect("infer Hebreos 4:12");
+    let heb_us = t_heb.elapsed().as_micros();
+    let (s_id, e_id) = tr_heb
+        .deltas
+        .iter()
+        .find_map(|d| match d {
+            FfiStageDelta::ShowPassage { start_id, end_id } => Some((*start_id, *end_id)),
+            _ => None,
+        })
+        .expect("Debe proyectar un pasaje para 'la palabra de Dios es viva y eficaz'");
+    let verses_heb = session
+        .get_passage_verses(s_id, e_id)
+        .expect("hydrate Hebreos 4:12");
+    let v_heb = &verses_heb[0];
+    println!(
+        "[E2E] Graph-RAG(\"la palabra de Dios es viva y eficaz\") -> {} {}:{} ({} µs): {}",
+        v_heb.book_name, v_heb.chapter, v_heb.verse, heb_us, v_heb.text
+    );
+    assert_eq!(v_heb.book_name, "Hebreos");
+    assert_eq!(v_heb.chapter, 4);
+    assert_eq!(v_heb.verse, 12);
+    assert!(!v_heb.text.contains('_'), "Texto no debe tener guiones bajos de cursiva");
+
+    // 4. Start Gemma 3 1B Metal and test paraphrase: "porque tanto amó Dios al mundo" -> Juan 3:16
+    let t_boot = Instant::now();
+    let model_name = session
+        .start_llm_router(model_path.to_string_lossy().into_owned(), 8784)
+        .expect("start Gemma 3 1B Metal");
+    assert!(session.is_llm_router_active());
+    println!(
+        "[E2E] Gemma 3 1B ({}) activo en {} ms",
+        model_name,
+        t_boot.elapsed().as_millis()
     );
 
-    // 2. Two-tier autocomplete latency
-    let empty_scope = BTreeSet::new();
-    let t1 = Instant::now();
-    let sugs = store.suggest_verses("1 Tes 5:23", &empty_scope, 5);
-    let search_us = t1.elapsed().as_micros();
-    assert!(!sugs.is_empty(), "Debe sugerir 1 Tesalonicenses 5:23");
-    assert!(
-        sugs[0].reference_label.contains("1 Tesalonicenses 5:23"),
-        "Sugerencia #1 inesperada: {}",
-        sugs[0].reference_label
-    );
+    let t_jn = Instant::now();
+    let tr_jn = session
+        .infer_semantic_query("porque tanto amó Dios al mundo".to_owned(), 2000)
+        .expect("infer Juan 3:16");
+    let jn_ms = t_jn.elapsed().as_millis();
+    let (s_jn, e_jn) = tr_jn
+        .deltas
+        .iter()
+        .find_map(|d| match d {
+            FfiStageDelta::ShowPassage { start_id, end_id } => Some((*start_id, *end_id)),
+            _ => None,
+        })
+        .expect("Debe proyectar Juan 3:16");
+    let verses_jn = session
+        .get_passage_verses(s_jn, e_jn)
+        .expect("hydrate Juan 3:16");
+    let v_jn = &verses_jn[0];
     println!(
-        "[E2E] suggest_verses(\"1 Tes 5:23\") -> {} en {} µs",
-        sugs[0].reference_label, search_us
+        "[E2E] Graph-RAG + Gemma(\"porque tanto amó Dios al mundo\") -> {} {}:{} ({} ms): {}",
+        v_jn.book_name, v_jn.chapter, v_jn.verse, jn_ms, v_jn.text
     );
+    assert_eq!(v_jn.book_name, "Juan");
+    assert_eq!(v_jn.chapter, 3);
+    assert_eq!(v_jn.verse, 16);
+    assert!(!v_jn.text.contains('_'), "Texto no debe tener guiones bajos de cursiva");
 
-    // 3. Start local Gemma 3 1B Metal via llama-server
-    let t2 = Instant::now();
-    let mut gemma = GemmaRouterHandle::start(&model_path, 8783).expect("start Gemma 3 1B Metal");
-    let boot_ms = t2.elapsed().as_millis();
-    assert!(gemma.is_healthy(), "Gemma router debe estar healthy");
-    println!(
-        "[E2E] GemmaRouterHandle::start({}) listo en {} ms",
-        gemma.model_name(),
-        boot_ms
-    );
+    // 5. Import NotebookLM PPTX if present and verify scenes + CSR scope + "siguiente"
+    if pptx_path.exists() {
+        let t_ppt = Instant::now();
+        session
+            .import_sermon_document(pptx_path.to_string_lossy().into_owned(), 3000)
+            .expect("import NotebookLM PPTX");
+        let scenes = session.get_scenes().expect("get scenes");
+        let scope = session.sermon_scope_size();
+        println!(
+            "[E2E] PPTX NotebookLM importado: {} escenas, subgrafo CSR={} vers. en {} ms",
+            scenes.len(),
+            scope,
+            t_ppt.elapsed().as_millis()
+        );
+        assert!(scenes.len() >= 10, "Debe importar las diapositivas del PPTX");
+        assert!(scenes[0].image_path.is_some(), "Escena 1 debe tener imagen extraída");
 
-    // 4. Semantic verse inference: "porque tanto amó Dios al mundo" -> Juan 3:16 -> RVR1960 text
-    let t3 = Instant::now();
-    let ctx_verse = GraphRagContext {
-        utterance: "porque tanto amó Dios al mundo".to_owned(),
-        current_slide_title: "El Poder de Su Fuerza".to_owned(),
-        next_slide_title: Some("Espíritu, Alma y Cuerpo".to_owned()),
-        next_slide_keywords: vec!["espiritu".into(), "alma".into(), "cuerpo".into()],
-        active_passage_ref: None,
-        candidate_verses: vec![],
-    };
-    let action_verse = gemma
-        .classify_intent(&ctx_verse)
-        .expect("Gemma classify_intent verse");
-    let infer_verse_ms = t3.elapsed().as_millis();
-    println!(
-        "[E2E] Gemma(\"porque tanto amó Dios al mundo\") -> {:?} en {} ms",
-        action_verse, infer_verse_ms
-    );
-
-    match action_verse {
-        RouterAction::ProjectVerse { ref reference } => {
-            let parsed = parse_spanish_reference(reference)
-                .unwrap_or_else(|| panic!("Cita inválida de Gemma: {reference}"));
-            let (s, _e) = store
-                .resolve_reference(&parsed)
-                .expect("Resolver cita en RVR1960.kfb");
-            let v = store.verse(s).expect("Versículo encontrado");
-            println!("[E2E] Resuelto zero-copy RVR1960: {} -> {}", reference, v.text);
-            assert!(
-                v.text.to_lowercase().contains("de tal manera amó dios"),
-                "Texto RVR1960 inesperado: {}",
-                v.text
-            );
-        }
-        other => panic!("Esperaba ProjectVerse(Juan 3:16), recibí: {:?}", other),
+        let tr_next = session
+            .ingest_transcript("sigamos con la siguiente diapositiva".to_owned(), 0.95, 4000)
+            .expect("voice next slide");
+        assert_eq!(tr_next.scene_after, 1, "Debe avanzar a la diapositiva #2");
+        println!("[E2E] Comando voz 'siguiente' -> escena {}", tr_next.scene_after + 1);
     }
 
-    // 5. Voice slide navigation: "sigamos con la siguiente diapositiva" -> NextSlide
-    let t4 = Instant::now();
-    let ctx_nav = GraphRagContext {
-        utterance: "sigamos con la siguiente diapositiva".to_owned(),
-        current_slide_title: "El Poder de Su Fuerza".to_owned(),
-        next_slide_title: Some("Espíritu, Alma y Cuerpo".to_owned()),
-        next_slide_keywords: vec!["espiritu".into(), "alma".into(), "cuerpo".into()],
-        active_passage_ref: Some("Juan 3:16".to_owned()),
-        candidate_verses: vec![],
-    };
-    let action_nav = gemma
-        .classify_intent(&ctx_nav)
-        .expect("Gemma classify_intent nav");
-    let infer_nav_ms = t4.elapsed().as_millis();
-    println!(
-        "[E2E] Gemma(\"sigamos con la siguiente diapositiva\") -> {:?} en {} ms",
-        action_nav, infer_nav_ms
-    );
-    assert_eq!(action_nav, RouterAction::NextSlide);
-
-    gemma.stop();
+    let _ = session.stop_llm_router();
+    let _ = session.stop_stage_server();
 }

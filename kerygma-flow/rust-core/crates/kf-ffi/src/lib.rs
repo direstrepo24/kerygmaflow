@@ -728,11 +728,105 @@ impl KerygmaSession {
                 book_name,
                 chapter: v.chapter.to_native(),
                 verse: v.verse.to_native(),
-                text: v.text.as_str().to_string(),
+                text: clean_verse_text(v.text.as_str()),
             });
         }
         Ok(verses)
     }
+
+    /// Explicit 2-stage Graph-RAG semantic inference (used by the "🧠 Inferir" button):
+    /// 1. Exact parsed citation or strong FST/CSR Graph-RAG retrieval (< 1 ms, 0 hallucinations).
+    /// 2. Grounded Gemma 3 1B reranker with top-3 verified RVR1960 candidates for paraphrases/commands.
+    pub fn infer_semantic_query(
+        &self,
+        query: String,
+        timestamp_ms: u64,
+    ) -> Result<FfiDecisionTrace, FfiError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(DecisionTrace {
+                timestamp_ms,
+                scene_before: 0,
+                scene_after: 0,
+                reason: kf_domain::DecisionReason::NoMatch,
+                deltas: Vec::new(),
+            }
+            .into());
+        }
+
+        // Stage 1: Exact citation or high-precision Graph-RAG lexical retrieval (< 1 ms)
+        {
+            let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+            let mut eng = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+
+            if let Some(parsed) = kf_bible::parse_spanish_reference(trimmed) {
+                if let Ok((s, e)) = bible.resolve_reference(&parsed) {
+                    let tr = eng.project_passage_ids(s, e, timestamp_ms);
+                    sync_highlights_and_broadcast(
+                        &bible,
+                        &eng,
+                        &tr,
+                        &self.highlighted_words,
+                        &self.stage_server,
+                    );
+                    return Ok(tr.into());
+                }
+            }
+
+            let tokens = kf_bible::normalize::tokenize_spanish(trimmed);
+            let scope = eng.sermon_scope();
+            let top_in_sermon = if !scope.is_empty() {
+                bible.retrieve_top_candidates_in_scope(&tokens, Some(scope), 3)
+            } else {
+                Vec::new()
+            };
+            if let Some(&(vid, hits, _score)) = top_in_sermon.first() {
+                if hits >= 2 {
+                    let tr = eng.project_passage_ids(vid, vid, timestamp_ms);
+                    sync_highlights_and_broadcast(
+                        &bible,
+                        &eng,
+                        &tr,
+                        &self.highlighted_words,
+                        &self.stage_server,
+                    );
+                    return Ok(tr.into());
+                }
+            }
+            let top_global = bible.retrieve_top_candidates_in_scope(&tokens, None, 3);
+            if let Some(&(vid, hits, _score)) = top_global.first() {
+                if hits >= 3 {
+                    let tr = eng.project_passage_ids(vid, vid, timestamp_ms);
+                    sync_highlights_and_broadcast(
+                        &bible,
+                        &eng,
+                        &tr,
+                        &self.highlighted_words,
+                        &self.stage_server,
+                    );
+                    return Ok(tr.into());
+                }
+            }
+        }
+
+        // Stage 2: Full Graph-RAG + Grounded Gemma 3 1B Metal reranker
+        process_transcript_with_graph_rag(
+            &self.bible,
+            &self.engine,
+            &self.llm_router,
+            &self.highlighted_words,
+            &self.stage_server,
+            trimmed,
+            0.95,
+            timestamp_ms,
+        )
+        .map(Into::into)
+        .ok_or(FfiError::LockPoisoned)
+    }
+}
+
+fn clean_verse_text(raw: &str) -> String {
+    raw.replace("__", "").replace('_', "").trim().to_string()
 }
 
 fn process_transcript_with_graph_rag(
@@ -787,10 +881,31 @@ fn process_transcript_with_graph_rag(
             .active_passage()
             .map(|(s, e)| format_range_label(&bible, s, e));
 
-        let candidate_verses: Vec<String> = bible
-            .suggest_verses(transcript, eng.sermon_scope(), 4)
+        // Retrieve high-signal Graph-RAG candidates (sermon CSR subgraph first, then global FST TF-IDF)
+        let tokens = kf_bible::normalize::tokenize_spanish(transcript);
+        let scope = eng.sermon_scope();
+        let mut top_ids = if !scope.is_empty() {
+            bible.retrieve_top_candidates_in_scope(&tokens, Some(scope), 3)
+        } else {
+            Vec::new()
+        };
+        if top_ids.len() < 3 {
+            for cand in bible.retrieve_top_candidates_in_scope(&tokens, None, 3) {
+                if !top_ids.iter().any(|(vid, _, _)| *vid == cand.0) {
+                    top_ids.push(cand);
+                }
+            }
+        }
+        let candidate_verses: Vec<String> = top_ids
             .into_iter()
-            .map(|s| format!("{}: {}", s.reference_label, s.preview_text))
+            .take(3)
+            .filter_map(|(vid, _, _)| {
+                let v = bible.verse(vid)?;
+                let label = format_range_label(&bible, vid, vid);
+                let text = clean_verse_text(v.text.as_str());
+                let short: String = text.chars().take(90).collect();
+                Some(format!("{label}: {short}"))
+            })
             .collect();
 
         (
@@ -937,7 +1052,7 @@ fn build_stage_payload(
                         .iter()
                         .map(|v| StageVerseDto {
                             verse: v.verse.to_native(),
-                            text: v.text.as_str().to_string(),
+                            text: clean_verse_text(v.text.as_str()),
                         })
                         .collect()
                 })

@@ -206,6 +206,12 @@ impl GemmaRouterHandle {
         if let Some(ref active_ref) = ctx.active_passage_ref {
             prompt.push_str(&format!("- Versículo activo: {active_ref}\n"));
         }
+        if !ctx.candidate_verses.is_empty() {
+            prompt.push_str("- Candidatos verificados del grafo RVR1960 (priorízalos si coinciden con la frase):\n");
+            for cand in ctx.candidate_verses.iter().take(3) {
+                prompt.push_str(&format!("  * {cand}\n"));
+            }
+        }
         prompt.push_str(&format!(
             "\nPredicador: \"{}\" ->",
             ctx.utterance
