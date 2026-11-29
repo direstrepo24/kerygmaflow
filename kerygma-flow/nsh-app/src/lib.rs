@@ -9,8 +9,9 @@
 //! - Built-in Wi-Fi WebSocket `/stage` server (`kf-stage-server`) for tablets, Windows & projectors
 //! - Tablet emulation mode (`1024x768`) + 4 visual templates + Blackout + Freeze + Undo.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kf_ffi::{
@@ -19,9 +20,29 @@ use kf_ffi::{
 };
 use nsh_core::desktop::WindowMode;
 use nsh_core::element::desktop::{displays, window as app_window};
-use nsh_core::element::input;
+use nsh_core::element::{ImageSrc, input};
 use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
+
+type RgbaSlideCache = Arc<Mutex<HashMap<String, Option<(u32, u32, Arc<[u8]>)>>>>;
+
+fn load_slide_rgba(cache: &RgbaSlideCache, path: &str) -> Option<(u32, u32, Arc<[u8]>)> {
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(path) {
+            return cached.clone();
+        }
+    }
+    let decoded = image::open(path).ok().map(|img| {
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let bytes: Arc<[u8]> = Arc::from(rgba.into_raw().into_boxed_slice());
+        (w, h, bytes)
+    });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(path.to_owned(), decoded.clone());
+    }
+    decoded
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct ProjectedPassage {
@@ -104,6 +125,7 @@ fn render_stage_surface(
     active_scene_idx: Signal<u32>,
     template: Signal<FfiTemplateId>,
     blackout: Signal<bool>,
+    img_cache: RgbaSlideCache,
     is_preview: bool,
 ) -> impl IntoElement {
     let base_text_size = if is_preview { 16.0 } else { 42.0 };
@@ -171,22 +193,23 @@ fn render_stage_surface(
             if let Some(scene) = sc_list.get(idx) {
                 if let Some(ref img_path) = scene.image_path {
                     if !img_path.is_empty() {
-                        let uri = if img_path.starts_with("file://") {
-                            img_path.clone()
-                        } else {
-                            format!("file://{img_path}")
-                        };
-                        return view()
-                            .flex_1()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                image(uri)
-                                    .flex_1()
-                                    .w_full()
-                                    .h_full(),
-                            )
-                            .into_element();
+                        if let Some((w, h, pixels)) = load_slide_rgba(&img_cache, img_path) {
+                            let src = ImageSrc::rgba(w, h, pixels);
+                            return view()
+                                .flex_1()
+                                .w_full()
+                                .h_full()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    image(src)
+                                        .flex_1()
+                                        .w_full()
+                                        .h_full()
+                                        .object_fit(ResizeMode::Contain),
+                                )
+                                .into_element();
+                        }
                     }
                 }
                 return view()
@@ -247,6 +270,7 @@ pub fn App() -> impl IntoElement {
     let scenes = signal(initial_scenes);
     let active_scene_idx = signal(0_u32);
     let projected = signal(Option::<ProjectedPassage>::None);
+    let img_cache: RgbaSlideCache = Arc::new(Mutex::new(HashMap::new()));
     let template = signal(initial_theme.template_id);
     let blackout = signal(false);
     let frozen = signal(false);
@@ -538,16 +562,20 @@ pub fn App() -> impl IntoElement {
     };
 
     let sess_main = session.clone();
+    let img_cache_main = img_cache.clone();
     let main_content = move || {
         let sess_pick = sess_main.clone();
         let sess_scene = sess_main.clone();
         let sess_nav = sess_main.clone();
         let sess_tpl = sess_main.clone();
+        let cache_stage = img_cache_main.clone();
+        let cache_preview = img_cache_main.clone();
         let run_search_cb = run_search.clone();
         let toggle_gemma_cb = toggle_gemma.clone();
         let toggle_mic_cb = toggle_mic.clone();
         let import_doc_cb = import_doc.clone();
         let run_infer_cb = run_infer.clone();
+        let run_infer_submit = run_infer.clone();
         let cycle_ver_cb = cycle_version.clone();
         let toggle_ws_cb = toggle_ws.clone();
         let apply_nav = apply_deltas.clone();
@@ -577,6 +605,7 @@ pub fn App() -> impl IntoElement {
                         active_scene_idx,
                         template,
                         blackout,
+                        cache_stage.clone(),
                         false,
                     )
                 });
@@ -804,6 +833,11 @@ pub fn App() -> impl IntoElement {
                             .on_change(move |txt: &str| {
                                 query.set(txt.to_owned());
                                 run_search_cb(txt);
+                            })
+                            .on_submit(move |txt: &str| {
+                                query.set(txt.to_owned());
+                                suggestions.set(Vec::new());
+                                run_infer_submit();
                             }),
                     )
                     .child(action_pill("✕", 0x21262D, move || {
@@ -1064,6 +1098,7 @@ pub fn App() -> impl IntoElement {
                                         active_scene_idx,
                                         template,
                                         blackout,
+                                        cache_preview.clone(),
                                         true,
                                     )),
                             )

@@ -794,8 +794,8 @@ impl KerygmaSession {
                 }
             }
             let top_global = bible.retrieve_top_candidates_in_scope(&tokens, None, 3);
-            if let Some(&(vid, hits, _score)) = top_global.first() {
-                if hits >= 3 {
+            if let Some(&(vid, hits, score)) = top_global.first() {
+                if hits >= 3 || (hits >= 2 && score >= 10.5) {
                     let tr = eng.project_passage_ids(vid, vid, timestamp_ms);
                     sync_highlights_and_broadcast(
                         &bible,
@@ -826,7 +826,11 @@ impl KerygmaSession {
 }
 
 fn clean_verse_text(raw: &str) -> String {
-    raw.replace("__", "").replace('_', "").trim().to_string()
+    raw.replace("__", "")
+        .replace('_', "")
+        .replace("/n", "\n")
+        .trim()
+        .to_string()
 }
 
 fn process_transcript_with_graph_rag(

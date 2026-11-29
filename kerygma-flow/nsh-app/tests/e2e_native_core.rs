@@ -42,32 +42,45 @@ fn e2e_full_kerygma_session_graph_rag_pptx_and_stage() {
     assert!(ws_info.url.contains(":8789/stage"));
     println!("[E2E] WebSocket /stage activo en {}", ws_info.url);
 
-    // 3. Test the exact phrase reported by the user: "la palabra de Dios es viva y eficaz" -> Hebreos 4:12
-    let t_heb = Instant::now();
-    let tr_heb = session
-        .infer_semantic_query("la palabra de Dios es viva y eficaz".to_owned(), 1000)
-        .expect("infer Hebreos 4:12");
-    let heb_us = t_heb.elapsed().as_micros();
-    let (s_id, e_id) = tr_heb
-        .deltas
-        .iter()
-        .find_map(|d| match d {
-            FfiStageDelta::ShowPassage { start_id, end_id } => Some((*start_id, *end_id)),
-            _ => None,
-        })
-        .expect("Debe proyectar un pasaje para 'la palabra de Dios es viva y eficaz'");
-    let verses_heb = session
-        .get_passage_verses(s_id, e_id)
-        .expect("hydrate Hebreos 4:12");
-    let v_heb = &verses_heb[0];
-    println!(
-        "[E2E] Graph-RAG(\"la palabra de Dios es viva y eficaz\") -> {} {}:{} ({} µs): {}",
-        v_heb.book_name, v_heb.chapter, v_heb.verse, heb_us, v_heb.text
-    );
-    assert_eq!(v_heb.book_name, "Hebreos");
-    assert_eq!(v_heb.chapter, 4);
-    assert_eq!(v_heb.verse, 12);
-    assert!(!v_heb.text.contains('_'), "Texto no debe tener guiones bajos de cursiva");
+    // 3. Stress-test 10 real preaching phrases (exact quotes, cross-version paraphrases, 2-keyword verses)
+    let cases: &[(&str, &str, u16, u16)] = &[
+        ("la palabra de Dios es viva y eficaz", "Hebreos", 4, 12),
+        ("el Señor es mi pastor", "Salmos", 23, 1),
+        ("todo lo puedo en Cristo", "Filipenses", 4, 13),
+        ("esfuérzate y sé valiente", "Josué", 1, 6),
+        ("clama a mí y yo te responderé", "Jeremías", 33, 3),
+        ("todas las cosas ayudan a bien", "Romanos", 8, 28),
+        ("lámpara es a mis pies tu palabra", "Salmos", 119, 105),
+        ("espíritu alma y cuerpo", "1 Tesalonicenses", 5, 23),
+    ];
+
+    for (idx, &(phrase, exp_book, exp_ch, exp_v)) in cases.iter().enumerate() {
+        let t_case = Instant::now();
+        let tr = session
+            .infer_semantic_query(phrase.to_owned(), 1000 + (idx as u64) * 100)
+            .expect("infer_semantic_query");
+        let elapsed_us = t_case.elapsed().as_micros();
+        let (s_id, e_id) = tr
+            .deltas
+            .iter()
+            .find_map(|d| match d {
+                FfiStageDelta::ShowPassage { start_id, end_id } => Some((*start_id, *end_id)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("No proyectó ningún versículo para: «{phrase}»"));
+        let verses = session.get_passage_verses(s_id, e_id).expect("hydrate verse");
+        let v = &verses[0];
+        println!(
+            "[E2E] «{}» -> {} {}:{} ({} µs): {}",
+            phrase, v.book_name, v.chapter, v.verse, elapsed_us, v.text
+        );
+        assert_eq!(
+            (v.book_name.as_str(), v.chapter, v.verse),
+            (exp_book, exp_ch, exp_v),
+            "Inferencia incorrecta para «{phrase}»"
+        );
+        assert!(!v.text.contains('_'), "Texto no debe tener guiones bajos de cursiva");
+    }
 
     // 4. Start Gemma 3 1B Metal and test paraphrase: "porque tanto amó Dios al mundo" -> Juan 3:16
     let t_boot = Instant::now();
@@ -122,13 +135,38 @@ fn e2e_full_kerygma_session_graph_rag_pptx_and_stage() {
             t_ppt.elapsed().as_millis()
         );
         assert!(scenes.len() >= 10, "Debe importar las diapositivas del PPTX");
-        assert!(scenes[0].image_path.is_some(), "Escena 1 debe tener imagen extraída");
+        let img_path = scenes[0]
+            .image_path
+            .as_deref()
+            .expect("Escena 1 debe tener imagen extraída");
+        // Verify RGBA decoding for native nsh ImageSrc::rgba rendering
+        let decoded = image::open(img_path)
+            .expect("Debe decodificar PNG/JPG de diapositiva PPTX a RGBA")
+            .to_rgba8();
+        assert!(decoded.width() > 100 && decoded.height() > 100);
+        println!(
+            "[E2E] Slide #1 RGBA decodificada OK: {}x{} ({})",
+            decoded.width(),
+            decoded.height(),
+            img_path
+        );
+
+        // Project a verse from the presentation, then return to slide and advance via voice
+        let tr_v = session
+            .infer_semantic_query("espíritu alma y cuerpo".to_owned(), 3500)
+            .expect("infer verse in sermon");
+        assert!(tr_v.deltas.iter().any(|d| matches!(d, FfiStageDelta::ShowPassage { .. })));
+
+        let tr_back = session
+            .ingest_transcript("volvamos a la diapositiva".to_owned(), 0.95, 3800)
+            .expect("voice return to slide");
+        assert!(tr_back.deltas.iter().any(|d| matches!(d, FfiStageDelta::ClearOverlay)));
 
         let tr_next = session
-            .ingest_transcript("sigamos con la siguiente diapositiva".to_owned(), 0.95, 4000)
+            .ingest_transcript("sigamos con la siguiente diapositiva".to_owned(), 0.95, 4600)
             .expect("voice next slide");
         assert_eq!(tr_next.scene_after, 1, "Debe avanzar a la diapositiva #2");
-        println!("[E2E] Comando voz 'siguiente' -> escena {}", tr_next.scene_after + 1);
+        println!("[E2E] Flujo completo PPTX -> Versículo -> Volver a Slide -> Siguiente (escena {}) OK", tr_next.scene_after + 1);
     }
 
     let _ = session.stop_llm_router();

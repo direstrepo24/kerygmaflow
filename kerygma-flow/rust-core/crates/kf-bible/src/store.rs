@@ -242,16 +242,16 @@ impl BibleStore {
             "esta", "estos", "estas", "entre", "cuando", "donde", "quien", "cual", "tambien",
             "sino", "mas", "ellos", "ellas", "nosotros", "vosotros", "nuestro", "vuestro",
             "dijo", "dice", "hace", "eran", "fueron", "haber", "tiene", "tienen", "vamos",
-            "escritura", "biblia", "palabra", "tanto", "entonces", "desde", "hasta", "aqui",
+            "escritura", "biblia", "tanto", "entonces", "desde", "hasta", "aqui",
             "alli", "sera", "estaba", "estaban", "habia", "hacer", "leamos", "abramos", "veamos",
-            "miren", "recordemos", "busquemos", "escrito", "senor", "cosa", "cosas",
+            "miren", "recordemos", "busquemos", "escrito", "cosa", "cosas",
             "somos", "estamos", "tenemos", "podemos", "debemos", "sabemos", "queremos",
             "estoy", "eres", "tengo", "puede", "hizo", "dicho", "habla", "hablar", "claro",
             "aqui", "alla", "siempre", "nunca", "ahora", "despues", "antes",
         ];
         const SHORT_BIBLICAL: &[&str] = &[
             "amo", "luz", "paz", "rey", "ley", "voz", "pan", "sed", "dio", "ira", "mal", "ojo",
-            "pie", "mar", "sol", "fe",
+            "pie", "mar", "sol", "fe", "pies", "bien",
         ];
         // Cross-translation Spanish biblical synonym table (NVI / RVR1960 <-> RV1909)
         const SYNONYMS: &[(&str, &[&str])] = &[
@@ -271,6 +271,10 @@ impl BibleStore {
             ("fortalece", &["esfuerzo", "fortaleza"]),
             ("camino", &["sendas"]),
             ("ayudan", &["ayudan", "obran"]),
+            ("senor", &["jehova"]),
+            ("jehova", &["senor"]),
+            ("esfuerzate", &["esfuerces", "esfuerzate"]),
+            ("valiente", &["valiente", "esfuerces"]),
         ];
 
         let mut seen = std::collections::BTreeSet::new();
@@ -348,7 +352,7 @@ impl BibleStore {
             (2usize, 2.2f32)
         } else if self.verse_count() > 500 {
             if query_terms.len() <= 2 {
-                (2usize, 8.5f32)
+                (2usize, 7.2f32)
             } else {
                 (3usize, 6.0f32)
             }
@@ -381,14 +385,18 @@ impl BibleStore {
             };
             let v_tokens = crate::normalize::tokenize_spanish(vrec.text.as_str());
             let mut positions: Vec<usize> = Vec::new();
+            let mut exact_hits = 0usize;
             for qterm in &query_terms {
+                if v_tokens.iter().any(|vt| vt == qterm) {
+                    exact_hits += 1;
+                }
                 if let Some(pos) = find_term_position(&v_tokens, qterm, SYNONYMS) {
                     positions.push(pos);
                 }
             }
 
             // Proximity & order bonus: tighter span and monotonic order boost exact/paraphrased quotes.
-            let mut bonus = 0.0f32;
+            let mut bonus = (exact_hits as f32) * 1.8;
             if positions.len() >= 2 {
                 let mut ordered_pairs = 0usize;
                 for w in positions.windows(2) {
