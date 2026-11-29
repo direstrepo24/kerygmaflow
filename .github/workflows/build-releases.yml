@@ -1,0 +1,75 @@
+name: Build KerygmaFlow Releases (Windows & macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+
+jobs:
+  build-windows:
+    name: Windows x64 (.exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly (MSRV >= 1.97 for nsh 0.7.2)
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kerygma-flow/nsh-app -> target
+
+      - name: Build KerygmaFlow.exe (Release, native Win32/Direct2D, 0% JVM)
+        shell: pwsh
+        run: |
+          cargo +nightly build --release --manifest-path kerygma-flow/nsh-app/Cargo.toml
+
+      - name: Package portable Windows ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/KerygmaFlow-Windows/bibles | Out-Null
+          Copy-Item kerygma-flow/nsh-app/target/release/nsh-app-kerygmaflow.exe dist/KerygmaFlow-Windows/KerygmaFlow.exe
+          @"
+          KerygmaFlow (Windows x64 - Nativo, 0% JVM)
+          ==========================================
+          1. Copia tu archivo RVR1960.kfb dentro de la carpeta 'bibles\' junto a KerygmaFlow.exe
+             (o en %USERPROFILE%\.kerygmaflow\bibles\RVR1960.kfb).
+          2. Haz doble clic en KerygmaFlow.exe.
+          3. Conecta un proyector HDMI/USB-C o abre 'Stage QR' para proyectar por Wi-Fi a cualquier tablet/TV.
+          "@ | Set-Content -Path dist/KerygmaFlow-Windows/LEEME.txt -Encoding UTF8
+          Compress-Archive -Path dist/KerygmaFlow-Windows/* -DestinationPath dist/KerygmaFlow-Windows-x64.zip -Force
+
+      - name: Upload Windows Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KerygmaFlow-Windows-x64
+          path: dist/KerygmaFlow-Windows-x64.zip
+
+  build-macos:
+    name: macOS Apple Silicon (arm64)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly (MSRV >= 1.97 for nsh 0.7.2)
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kerygma-flow/nsh-app -> target
+
+      - name: Build KerygmaFlow macOS arm64 (Release, native AppKit, 0% JVM)
+        run: |
+          cargo +nightly build --release --manifest-path kerygma-flow/nsh-app/Cargo.toml
+          mkdir -p dist/KerygmaFlow-macOS/bibles
+          cp kerygma-flow/nsh-app/target/release/nsh-app-kerygmaflow dist/KerygmaFlow-macOS/KerygmaFlow
+          cd dist && zip -r KerygmaFlow-macOS-arm64.zip KerygmaFlow-macOS
+
+      - name: Upload macOS Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KerygmaFlow-macOS-arm64
+          path: dist/KerygmaFlow-macOS-arm64.zip

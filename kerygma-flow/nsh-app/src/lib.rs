@@ -90,7 +90,25 @@ fn now_ms() -> u64 {
 }
 
 fn home_dir() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_owned()))
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Resolves `RVR1960.kfb` in portable order:
+/// 1. Next to the executable (`./bibles/RVR1960.kfb`) — zero-setup portable Windows/macOS ZIP!
+/// 2. User data directory (`~/.kerygmaflow/bibles/RVR1960.kfb` or `%USERPROFILE%\.kerygmaflow\bibles\RVR1960.kfb`).
+fn resolve_default_kfb_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let portable = dir.join("bibles").join("RVR1960.kfb");
+            if portable.exists() {
+                return portable;
+            }
+        }
+    }
+    home_dir().join(".kerygmaflow/bibles/RVR1960.kfb")
 }
 
 fn color_from_rgb(c: u32) -> Hsla {
@@ -278,7 +296,7 @@ fn render_stage_surface(
 
 #[component]
 pub fn App() -> impl IntoElement {
-    let kfb_path = home_dir().join(".kerygmaflow/bibles/RVR1960.kfb");
+    let kfb_path = resolve_default_kfb_path();
     let session = KerygmaSession::new_demo(kfb_path.to_string_lossy().into_owned(), 700)
         .expect("Failed to initialize KerygmaSession");
 
