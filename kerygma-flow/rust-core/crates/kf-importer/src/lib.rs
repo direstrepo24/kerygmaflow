@@ -164,14 +164,31 @@ pub fn import_document_with_assets(
                     min_confidence: 0.75,
                 });
             }
-            (
-                SceneMedia::Passage {
-                    start_id,
-                    end_id,
-                    keywords: vec![],
-                },
-                scene_cues,
-            )
+            // Standard PPTX slides (PowerPoint / Google Slides) are presented as normal slides
+            // (`TitleCard`) while indexing their scripture references in `cues` for the RAG subgraph;
+            // the operator decides when to project a verse overlay and return to the slide.
+            if ext == "pptx" {
+                (
+                    SceneMedia::TitleCard {
+                        title: slide.title.clone(),
+                        subtitle: if slide.body.is_empty() {
+                            None
+                        } else {
+                            Some(slide.body.clone())
+                        },
+                    },
+                    scene_cues,
+                )
+            } else {
+                (
+                    SceneMedia::Passage {
+                        start_id,
+                        end_id,
+                        keywords: vec![],
+                    },
+                    scene_cues,
+                )
+            }
         } else {
             let trigger = build_trigger_phrase(&slide.title, &slide.body);
             let scene_cues = if idx > 0 && !trigger.is_empty() {
@@ -242,7 +259,7 @@ fn extract_pptx_slides(
     for (num, entry_name) in slide_entries {
         let mut xml = String::new();
         archive.by_name(&entry_name)?.read_to_string(&mut xml)?;
-        let lines = extract_xml_tag_texts(&xml, "a:t");
+        let lines = extract_xml_paragraphs(&xml, "a:p", "a:t");
 
         // Also read speaker notes if present (`ppt/notesSlides/notesSlide{num}.xml`).
         let notes_name = format!("ppt/notesSlides/notesSlide{num}.xml");
@@ -455,6 +472,75 @@ fn extract_xml_tag_texts(xml: &str, tag: &str) -> Vec<String> {
         if !decoded.is_empty() {
             out.push(decoded);
         }
+        rest = &content_start[end_pos + close_tag.len()..];
+    }
+    out
+}
+
+fn extract_xml_paragraphs(xml: &str, para_tag: &str, text_tag: &str) -> Vec<String> {
+    let open_p = format!("<{para_tag}");
+    let close_p = format!("</{para_tag}>");
+    let mut paragraphs = Vec::new();
+    let mut rest = xml;
+
+    while let Some(start) = rest.find(&open_p) {
+        let after_open = &rest[start + open_p.len()..];
+        // Ensure we didn't match `<a:pPr>` when looking for `<a:p>`
+        if let Some(&next_b) = after_open.as_bytes().first() {
+            if next_b != b'>' && next_b != b' ' && next_b != b'/' {
+                rest = after_open;
+                continue;
+            }
+        }
+        let Some(gt_pos) = after_open.find('>') else {
+            break;
+        };
+        if gt_pos > 0 && after_open.as_bytes()[gt_pos - 1] == b'/' {
+            rest = &after_open[gt_pos + 1..];
+            continue;
+        }
+        let inner = &after_open[gt_pos + 1..];
+        let Some(end_pos) = inner.find(&close_p) else {
+            break;
+        };
+        let para_xml = &inner[..end_pos];
+        let runs = extract_xml_tag_texts_raw(para_xml, text_tag);
+        let joined = runs.concat();
+        let cleaned = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !cleaned.is_empty() {
+            paragraphs.push(cleaned);
+        }
+        rest = &inner[end_pos + close_p.len()..];
+    }
+
+    if paragraphs.is_empty() {
+        extract_xml_tag_texts(xml, text_tag)
+    } else {
+        paragraphs
+    }
+}
+
+fn extract_xml_tag_texts_raw(xml: &str, tag: &str) -> Vec<String> {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut rest = xml;
+
+    while let Some(start) = rest.find(&open_prefix) {
+        let after_open = &rest[start + open_prefix.len()..];
+        let Some(gt_pos) = after_open.find('>') else {
+            break;
+        };
+        if gt_pos > 0 && after_open.as_bytes()[gt_pos - 1] == b'/' {
+            rest = &after_open[gt_pos + 1..];
+            continue;
+        }
+        let content_start = &after_open[gt_pos + 1..];
+        let Some(end_pos) = content_start.find(&close_tag) else {
+            break;
+        };
+        let raw_text = &content_start[..end_pos];
+        out.push(decode_xml_entities(raw_text));
         rest = &content_start[end_pos + close_tag.len()..];
     }
     out

@@ -44,19 +44,25 @@ fn e2e_standard_pptx_fe_dimensiones_and_font_scale() {
     assert_eq!(scenes.len(), 26, "Debe cargar las 26 diapositivas de Fe dimensiones.pptx");
     assert!(scope_size >= 10, "Debe indexar los versículos de la presentación en el subgrafo RAG");
 
-    // Navigate from Slide 1 -> Slide 2 (Hebreos 11:1) via deterministic command "siguiente" (0 LLM)
+    // Navigate from Slide 1 -> Slide 2 via deterministic command "siguiente" (0 LLM):
+    // Standard PPTX slides render normally as authored (`title` / `image`) without hijacking
+    // them with a Bible overlay — the operator decides when to project a verse and return!
     let tr_next = session
         .ingest_transcript("siguiente".to_owned(), 0.95, 2000)
         .expect("command siguiente");
     assert_eq!(tr_next.scene_after, 1, "Debe avanzar a Slide #2");
-    let has_passage_on_slide2 = tr_next.deltas.iter().any(|d| matches!(d, FfiStageDelta::ShowPassage { .. }));
-    println!("[FE-E2E] Slide #2 deltas al decir 'siguiente': {:?}", tr_next.deltas);
-    assert!(
-        has_passage_on_slide2 || scenes[1].media_kind == "passage",
-        "Slide #2 debe proyectar Hebreos 11:1 automáticamente"
+    assert_eq!(
+        scenes[1].media_kind, "title",
+        "Diapositiva normal de PPTX debe presentarse tal cual (title), no reemplazada"
     );
+    assert!(
+        scenes[2].title.contains("dimensión"),
+        "XML runs dentro del mismo párrafo deben unirse limpiamente: {}",
+        scenes[2].title
+    );
+    println!("[FE-E2E] Slide #2 presentada normal (title), Slide #3 título limpio: «{}»", scenes[2].title);
 
-    // Verify two-tier search: "certeza" prioritizes Hebreos 11:1 from PPT (in_sermon = true) + global RVR1960 below
+    // Operator searches & projects Hebreos 11:1 from PPT RAG index, then returns to slide
     let sugs = session
         .suggest_verses("certeza".to_owned(), 8)
         .expect("suggest_verses certeza");
@@ -69,9 +75,18 @@ fn e2e_standard_pptx_fe_dimensiones_and_font_scale() {
         sugs.iter().any(|s| !s.in_sermon),
         "Debe incluir también versículos globales de RVR1960 debajo"
     );
+    let top = &sugs[0];
+    let tr_proj = session
+        .project_passage_ids(top.start_id, top.end_id, 2500)
+        .expect("project Hebreos 11:1");
+    assert!(tr_proj.deltas.iter().any(|d| matches!(d, FfiStageDelta::ShowPassage { .. })));
+    let tr_back = session
+        .clear_overlay(2800)
+        .expect("return to slide");
+    assert!(tr_back.deltas.iter().any(|d| matches!(d, FfiStageDelta::ClearOverlay)));
     println!(
-        "[FE-E2E] Búsqueda 'certeza' OK: #1 = {} (in_sermon={}), total {} resultados",
-        sugs[0].reference_label, sugs[0].in_sermon, sugs.len()
+        "[FE-E2E] Búsqueda 'certeza' -> Proyectar {} (★ Sermón) -> Volver a Slide OK",
+        top.reference_label
     );
 
     // Verify live font scale A+ / A- persistence

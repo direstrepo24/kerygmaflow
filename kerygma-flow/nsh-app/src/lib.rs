@@ -207,6 +207,11 @@ fn render_stage_surface(
                         }
                     }
                 }
+                let sub_text = if scene.subtitle.trim() == scene.title.trim() {
+                    String::new()
+                } else {
+                    scene.subtitle.clone()
+                };
                 return view()
                     .flex_1()
                     .flex_col()
@@ -220,7 +225,7 @@ fn render_stage_surface(
                             .text_color(color_from_rgb(fg)),
                     )
                     .child(
-                        text(scene.subtitle.clone())
+                        text(sub_text)
                             .text_size(px(sub_text_size * scale))
                             .text_color(color_from_rgb(accent)),
                     )
