@@ -1,13 +1,12 @@
-//! KerygmaFlow Native macOS/Desktop App powered by `nsh` (Native Shell).
+//! KerygmaFlow Native Desktop App powered by `nsh` (Native Shell).
 //!
-//! 0% JVM · 0% UniFFI · 0% WebView · 0% QuickJS.
-//! Full feature parity with Compose Multiplatform, directly linked to `KerygmaSession`:
-//! - PPTX/DOCX/MD/TXT import (including NotebookLM image slides + Apple Vision OCR + CSR subgraph)
-//! - Whisper Metal live microphone STT + voice commands + emphasis highlights
-//! - 2-stage Graph-RAG (`RVR1960.kfb` FST/CSR retrieval + grounded Gemma 3 1B Metal reranker)
-//! - Dual native `NSWindow`s (`Assistant` + `Stage 16:9`) + automatic external display detection
-//! - Built-in Wi-Fi WebSocket `/stage` server (`kf-stage-server`) for tablets, Windows & projectors
-//! - Tablet emulation mode (`1024x768`) + 4 visual templates + Blackout + Freeze + Undo.
+//! Stable Release (`main`): 0% JVM · 0% UniFFI · 0% WebView · 0% LLM required.
+//! - Instant two-tier Bible search (PPTX/DOCX/PDF sermon priority on top + full 31,103-verse RVR1960 below)
+//! - Imports PPTX (Microsoft PowerPoint, Google Slides, NotebookLM image decks), PDF, DOCX, MD, TXT
+//! - Scene Cue Rail with automatic Scripture/Image/Text slide projection
+//! - Deterministic Spanish voice commands & biblical connectors (Whisper Metal STT, 0 LLM)
+//! - Live Font Size control (`A-` / `A+`) in the bottom-left corner, synced to Stage & WebSocket `/stage`
+//! - Dual native windows (`Assistant` + `Stage 16:9`) + automatic HDMI projector + Tablet mode + WebSocket `/stage`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -50,14 +49,6 @@ struct ProjectedPassage {
     verses: Vec<FfiVerse>,
     translation: String,
     highlighted_words: Vec<u16>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum GemmaState {
-    Off,
-    Starting,
-    Active(String),
-    Error(String),
 }
 
 fn now_ms() -> u64 {
@@ -124,12 +115,15 @@ fn render_stage_surface(
     scenes: Signal<Vec<FfiSceneSummary>>,
     active_scene_idx: Signal<u32>,
     template: Signal<FfiTemplateId>,
+    font_scale: Signal<f32>,
     blackout: Signal<bool>,
     img_cache: RgbaSlideCache,
     is_preview: bool,
 ) -> impl IntoElement {
     let base_text_size = if is_preview { 16.0 } else { 42.0 };
     let ref_text_size = if is_preview { 12.0 } else { 22.0 };
+    let title_text_size = if is_preview { 18.0 } else { 46.0 };
+    let sub_text_size = if is_preview { 12.0 } else { 24.0 };
 
     view()
         .flex_1()
@@ -157,9 +151,10 @@ fn render_stage_surface(
                     .into_element();
             }
 
+            let scale = font_scale.get().clamp(0.6, 2.0);
             let (_, fg, accent) = template_palette(template.get());
 
-            // Priority 1: Active Scripture Passage overlay
+            // Priority 1: Active Scripture Passage (either manual search or Passage slide)
             if let Some(p) = projected.get() {
                 let combined: String = p
                     .verses
@@ -176,18 +171,18 @@ fn render_stage_surface(
                     .gap(px(if is_preview { 8.0 } else { 24.0 }))
                     .child(
                         text(format!("«{combined}»"))
-                            .text_size(px(base_text_size))
+                            .text_size(px(base_text_size * scale))
                             .text_color(color_from_rgb(fg)),
                     )
                     .child(
                         text(format!("— {} ({})", p.reference, p.translation))
-                            .text_size(px(ref_text_size))
+                            .text_size(px(ref_text_size * scale))
                             .text_color(color_from_rgb(accent)),
                     )
                     .into_element();
             }
 
-            // Priority 2: Active Scene (ImageAsset slide from PPTX or Text scene)
+            // Priority 2: Active Scene (ImageAsset slide from PPTX/PDF or Text slide)
             let sc_list = scenes.get();
             let idx = active_scene_idx.get() as usize;
             if let Some(scene) = sc_list.get(idx) {
@@ -221,12 +216,12 @@ fn render_stage_surface(
                     .gap(px(if is_preview { 8.0 } else { 20.0 }))
                     .child(
                         text(scene.title.clone())
-                            .text_size(px(if is_preview { 18.0 } else { 46.0 }))
+                            .text_size(px(title_text_size * scale))
                             .text_color(color_from_rgb(fg)),
                     )
                     .child(
                         text(scene.subtitle.clone())
-                            .text_size(px(if is_preview { 12.0 } else { 24.0 }))
+                            .text_size(px(sub_text_size * scale))
                             .text_color(color_from_rgb(accent)),
                     )
                     .into_element();
@@ -237,7 +232,7 @@ fn render_stage_surface(
                 .items_center()
                 .justify_center()
                 .child(
-                    text("KerygmaFlow Native Stage")
+                    text("KerygmaFlow Stage")
                         .text_size(px(if is_preview { 16.0 } else { 36.0 }))
                         .text_color(color_from_rgb(fg)),
                 )
@@ -252,10 +247,7 @@ pub fn App() -> impl IntoElement {
         .expect("Failed to initialize KerygmaSession");
 
     // Auto-start Wi-Fi WebSocket /stage server on port 8787 so tablets/projectors can connect right away
-    let initial_ws_url = session
-        .start_stage_server(8787)
-        .ok()
-        .map(|info| info.url);
+    let initial_ws_url = session.start_stage_server(8787).ok().map(|info| info.url);
 
     let initial_scenes = session.get_scenes().unwrap_or_default();
     let initial_versions = session.list_bible_versions();
@@ -272,11 +264,11 @@ pub fn App() -> impl IntoElement {
     let projected = signal(Option::<ProjectedPassage>::None);
     let img_cache: RgbaSlideCache = Arc::new(Mutex::new(HashMap::new()));
     let template = signal(initial_theme.template_id);
+    let font_scale = signal(initial_theme.font_scale.clamp(0.6, 2.0));
     let blackout = signal(false);
     let frozen = signal(false);
     let stage_open = signal(true);
     let tablet_emulation = signal(false);
-    let gemma_state = signal(GemmaState::Off);
     let listening = signal(false);
     let live_transcript = signal(String::new());
     let versions = signal(initial_versions);
@@ -284,7 +276,7 @@ pub fn App() -> impl IntoElement {
     let scope_size = signal(session.sermon_scope_size());
     let ws_url = signal(initial_ws_url);
     let status_line = signal(format!(
-        "Listo · {} versículos · 0% JVM · WebSocket /stage activo",
+        "Listo · {} versículos RVR1960 · Motor determinístico (0% LLM)",
         initial_verse_count
     ));
 
@@ -332,6 +324,16 @@ pub fn App() -> impl IntoElement {
         }
     };
 
+    // Helper: persist and broadcast theme (template + font_scale) to Stage & WebSocket /stage
+    let sync_theme = {
+        let sess = session.clone();
+        move |tpl: FfiTemplateId, scale: f32| {
+            let mut theme = default_theme_for_template(tpl);
+            theme.font_scale = scale.clamp(0.6, 2.0);
+            let _ = sess.update_theme(theme, now_ms());
+        }
+    };
+
     // Poll live microphone STT events every 250ms while listening
     {
         let sess = session.clone();
@@ -356,7 +358,7 @@ pub fn App() -> impl IntoElement {
         });
     }
 
-    // Search helper (two-tier: sermon CSR scope first, then full RVR1960)
+    // Two-tier search helper: PPTX/DOCX/PDF sermon priority on top + full RVR1960 below
     let run_search = {
         let sess = session.clone();
         move |q: &str| {
@@ -371,47 +373,47 @@ pub fn App() -> impl IntoElement {
         }
     };
 
-    // Toggle Gemma 3 1B Metal
-    let toggle_gemma = {
+    // Deterministic Enter / "Buscar" action (exact citation, voice command, or Graph-RAG FST — 0 LLM)
+    let run_project_query = {
         let sess = session.clone();
+        let apply = apply_deltas.clone();
         move || {
-            match gemma_state.get() {
-                GemmaState::Starting => return,
-                GemmaState::Active(_) => {
-                    let _ = sess.stop_llm_router();
-                    gemma_state.set(GemmaState::Off);
-                    status_line.set("Gemma 3 1B detenido".to_owned());
-                    return;
-                }
-                GemmaState::Off | GemmaState::Error(_) => {}
+            let q = query.get().trim().to_owned();
+            if q.is_empty() {
+                return;
             }
-            gemma_state.set(GemmaState::Starting);
-            status_line.set("Iniciando llama-server + Gemma 3 1B Metal...".to_owned());
-            let sess_bg = sess.clone();
-            spawn(async move {
-                let model = home_dir()
-                    .join(".kerygmaflow/models/gemma-3-1b-it-Q4_K_M.gguf")
-                    .to_string_lossy()
-                    .into_owned();
-                let res = blocking(move || sess_bg.start_llm_router(model, 8781)).await;
-                match res {
-                    Ok(Ok(name)) => {
-                        gemma_state.set(GemmaState::Active(name.clone()));
-                        status_line.set(format!("● Gemma 1B activo ({name}) + Graph-RAG listo"));
-                    }
-                    Ok(Err(e)) => {
-                        gemma_state.set(GemmaState::Error(e.to_string()));
-                        status_line.set(format!("⚠ Error Gemma: {e}"));
-                    }
-                    Err(e) => {
-                        gemma_state.set(GemmaState::Error(e.to_string()));
-                    }
+            let started = std::time::Instant::now();
+            match sess.infer_semantic_query(q.clone(), now_ms()) {
+                Ok(tr) if !tr.deltas.is_empty() => {
+                    apply(&tr.deltas);
+                    suggestions.set(Vec::new());
+                    status_line.set(format!(
+                        "✓ Proyectado ({:?}) en {} ms",
+                        tr.reason,
+                        started.elapsed().as_millis()
+                    ));
                 }
-            });
+                _ => {
+                    // Fallback: pick top suggestion from two-tier list if present
+                    if let Ok(found) = sess.suggest_verses(q, 1) {
+                        if let Some(top) = found.first() {
+                            if let Ok(tr) =
+                                sess.project_passage_ids(top.start_id, top.end_id, now_ms())
+                            {
+                                apply(&tr.deltas);
+                                suggestions.set(Vec::new());
+                                status_line.set(format!("✓ Proyectado: {}", top.reference_label));
+                                return;
+                            }
+                        }
+                    }
+                    status_line.set("Sin coincidencia exacta — selecciona una sugerencia de la lista".to_owned());
+                }
+            }
         }
     };
 
-    // Toggle live microphone Whisper Metal STT
+    // Toggle live microphone Whisper Metal STT (deterministic commands + connectors, 0 LLM)
     let toggle_mic = {
         let sess = session.clone();
         move || {
@@ -428,7 +430,7 @@ pub fn App() -> impl IntoElement {
             match sess.start_listening(model) {
                 Ok(()) => {
                     listening.set(true);
-                    status_line.set("🎙 Escuchando en vivo (Whisper Metal + Graph-RAG)...".to_owned());
+                    status_line.set("🎙 Comandos de voz activos (siguiente, imagen, citas)".to_owned());
                 }
                 Err(e) => {
                     status_line.set(format!("⚠ Error micrófono: {e}"));
@@ -437,11 +439,13 @@ pub fn App() -> impl IntoElement {
         }
     };
 
-    // Import PPTX / DOCX / MD / TXT via native OS file picker
+    // Import PPTX / PDF / DOCX / MD / TXT via native OS file picker
     let import_doc = {
         let sess = session.clone();
+        let apply = apply_deltas.clone();
         move || {
             let sess_bg = sess.clone();
+            let apply_after = apply.clone();
             spawn(async move {
                 let picked = pick_paths(OpenDialog::default()).await;
                 let Ok(Some(paths)) = picked else {
@@ -451,11 +455,12 @@ pub fn App() -> impl IntoElement {
                     return;
                 };
                 let path_str = path.to_string_lossy().into_owned();
-                status_line.set(format!("📂 Importando {} (OCR si es NotebookLM)...", path_str));
+                status_line.set(format!("📂 Importando {}...", path_str));
                 let sess_run = sess_bg.clone();
-                let res = blocking(move || sess_run.import_sermon_document(path_str, now_ms())).await;
+                let res =
+                    blocking(move || sess_run.import_sermon_document(path_str, now_ms())).await;
                 match res {
-                    Ok(Ok(_trace)) => {
+                    Ok(Ok(trace)) => {
                         let sc = sess_bg.get_scenes().unwrap_or_default();
                         let count = sc.len();
                         let first_title = sc
@@ -465,9 +470,10 @@ pub fn App() -> impl IntoElement {
                         scenes.set(sc);
                         active_scene_idx.set(0);
                         projected.set(None);
+                        apply_after(&trace.deltas);
                         scope_size.set(sess_bg.sermon_scope_size());
                         status_line.set(format!(
-                            "✓ Cargado «{}» ({} escenas · subgrafo CSR: {} versículos)",
+                            "✓ Cargado «{}» ({} diapositivas · {} versículos indexados)",
                             first_title,
                             count,
                             sess_bg.sermon_scope_size()
@@ -479,44 +485,6 @@ pub fn App() -> impl IntoElement {
                     Err(e) => {
                         status_line.set(format!("⚠ Error tarea importación: {e}"));
                     }
-                }
-            });
-        }
-    };
-
-    // Explicit 2-stage Graph-RAG semantic inference button ("🧠 Inferir")
-    let run_infer = {
-        let sess = session.clone();
-        let apply = apply_deltas.clone();
-        move || {
-            let q = query.get().trim().to_owned();
-            if q.is_empty() {
-                status_line.set("Escribe una frase o cita para inferir con Graph-RAG".to_owned());
-                return;
-            }
-            status_line.set(format!("🧠 Graph-RAG analizando «{q}»..."));
-            let sess_bg = sess.clone();
-            let apply_after = apply.clone();
-            spawn(async move {
-                let started = std::time::Instant::now();
-                let res = blocking(move || sess_bg.infer_semantic_query(q, now_ms())).await;
-                let ms = started.elapsed().as_millis();
-                match res {
-                    Ok(Ok(tr)) => {
-                        if tr.deltas.is_empty() {
-                            status_line.set(format!(
-                                "Sin coincidencia clara ({ms} ms). Activa Gemma 1B para paráfrasis."
-                            ));
-                        } else {
-                            apply_after(&tr.deltas);
-                            status_line.set(format!(
-                                "🧠 Graph-RAG → {:?} en {} ms",
-                                tr.reason, ms
-                            ));
-                        }
-                    }
-                    Ok(Err(e)) => status_line.set(format!("⚠ Error inferencia: {e}")),
-                    Err(e) => status_line.set(format!("⚠ Error tarea: {e}")),
                 }
             });
         }
@@ -567,18 +535,20 @@ pub fn App() -> impl IntoElement {
         let sess_pick = sess_main.clone();
         let sess_scene = sess_main.clone();
         let sess_nav = sess_main.clone();
-        let sess_tpl = sess_main.clone();
         let cache_stage = img_cache_main.clone();
         let cache_preview = img_cache_main.clone();
         let run_search_cb = run_search.clone();
-        let toggle_gemma_cb = toggle_gemma.clone();
         let toggle_mic_cb = toggle_mic.clone();
         let import_doc_cb = import_doc.clone();
-        let run_infer_cb = run_infer.clone();
-        let run_infer_submit = run_infer.clone();
+        let project_btn_cb = run_project_query.clone();
+        let project_submit_cb = run_project_query.clone();
         let cycle_ver_cb = cycle_version.clone();
         let toggle_ws_cb = toggle_ws.clone();
+        let apply_scene = apply_deltas.clone();
         let apply_nav = apply_deltas.clone();
+        let sync_theme_tpl = sync_theme.clone();
+        let sync_theme_minus = sync_theme.clone();
+        let sync_theme_plus = sync_theme.clone();
 
         // Automatically target external display (HDMI/USB-C projector) if one is connected
         let stage_window = {
@@ -604,6 +574,7 @@ pub fn App() -> impl IntoElement {
                         scenes,
                         active_scene_idx,
                         template,
+                        font_scale,
                         blackout,
                         cache_stage.clone(),
                         false,
@@ -626,7 +597,7 @@ pub fn App() -> impl IntoElement {
             .p(px(14.0))
             .gap(px(10.0))
             .child(stage_window)
-            // Row 1: Header & Primary Action Pills
+            // Row 1: Header & Primary Action Pills (Clean, no LLM clutter)
             .child(
                 view()
                     .flex_row()
@@ -638,7 +609,7 @@ pub fn App() -> impl IntoElement {
                             .flex_col()
                             .gap(px(2.0))
                             .child(
-                                text("KerygmaFlow · Native Shell")
+                                text("KerygmaFlow")
                                     .text_size(px(16.0))
                                     .text_color(color_from_rgb(0xF8FAFC)),
                             )
@@ -647,7 +618,7 @@ pub fn App() -> impl IntoElement {
                                     let n_disp = displays().len();
                                     let sc = scope_size.get();
                                     format!(
-                                        "{} pantalla(s) · Subgrafo CSR: {} vers. · {}",
+                                        "{} pantalla(s) · Índice PPT: {} vers. · {}",
                                         n_disp,
                                         sc,
                                         ws_url
@@ -665,9 +636,7 @@ pub fn App() -> impl IntoElement {
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            // Import PPTX / DOCX / MD
-                            .child(action_pill("📂 Importar", 0x1E293B, import_doc_cb))
-                            // Bible version selector
+                            .child(action_pill("📂 Importar PPT/PDF/Word", 0x1E293B, import_doc_cb))
                             .child(
                                 view()
                                     .px(px(10.0))
@@ -681,7 +650,6 @@ pub fn App() -> impl IntoElement {
                                             .text_color(color_from_rgb(0xF8FAFC)),
                                     ),
                             )
-                            // Whisper Mic toggle
                             .child(
                                 view()
                                     .px(px(10.0))
@@ -700,38 +668,13 @@ pub fn App() -> impl IntoElement {
                                             if listening.get() {
                                                 "⏹ Detener Voz"
                                             } else {
-                                                "🎙 Escuchar"
+                                                "🎙 Comandos Voz"
                                             }
                                         })
                                         .text_size(px(12.0))
                                         .text_color(color_from_rgb(0xFFFFFF)),
                                     ),
                             )
-                            // Gemma 1B status button
-                            .child(
-                                view()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(7.0))
-                                    .bg(move || match gemma_state.get() {
-                                        GemmaState::Active(_) => color_from_rgb(0x166534),
-                                        GemmaState::Starting => color_from_rgb(0x854D0E),
-                                        GemmaState::Error(_) => color_from_rgb(0x991B1B),
-                                        GemmaState::Off => color_from_rgb(0x1E293B),
-                                    })
-                                    .on_press(toggle_gemma_cb)
-                                    .child(
-                                        text(move || match gemma_state.get() {
-                                            GemmaState::Active(_) => "● Gemma ACTIVO".to_owned(),
-                                            GemmaState::Starting => "◌ Iniciando...".to_owned(),
-                                            GemmaState::Error(_) => "⚠ Gemma Error".to_owned(),
-                                            GemmaState::Off => "○ Gemma 1B".to_owned(),
-                                        })
-                                        .text_size(px(12.0))
-                                        .text_color(color_from_rgb(0xF8FAFC)),
-                                    ),
-                            )
-                            // WebSocket /stage toggle
                             .child(
                                 view()
                                     .px(px(10.0))
@@ -757,7 +700,6 @@ pub fn App() -> impl IntoElement {
                                         .text_color(color_from_rgb(0xFFFFFF)),
                                     ),
                             )
-                            // Tablet emulation toggle
                             .child(
                                 view()
                                     .px(px(10.0))
@@ -786,7 +728,6 @@ pub fn App() -> impl IntoElement {
                                         .text_color(color_from_rgb(0xFFFFFF)),
                                     ),
                             )
-                            // Stage window toggle
                             .child(
                                 view()
                                     .px(px(10.0))
@@ -814,7 +755,7 @@ pub fn App() -> impl IntoElement {
                             ),
                     ),
             )
-            // Row 2: Search + Graph-RAG Infer Bar
+            // Row 2: Instant Two-Tier Bible Search Bar (PPT priority + full RVR1960)
             .child(
                 view()
                     .flex_row()
@@ -828,7 +769,7 @@ pub fn App() -> impl IntoElement {
                             .rounded(px(8.0))
                             .bg(color_from_rgb(0x161B22))
                             .text_color(color_from_rgb(0xF8FAFC))
-                            .placeholder("Buscar cita (ej. 1 Tes 5:23) o frase para Graph-RAG (ej. la palabra de Dios es viva y eficaz)...")
+                            .placeholder("Buscar cita (Heb 11:1, 1 Tes 5:23) o palabras/temas (fe, certeza, viva eficaz)...")
                             .value(query)
                             .on_change(move |txt: &str| {
                                 query.set(txt.to_owned());
@@ -836,17 +777,16 @@ pub fn App() -> impl IntoElement {
                             })
                             .on_submit(move |txt: &str| {
                                 query.set(txt.to_owned());
-                                suggestions.set(Vec::new());
-                                run_infer_submit();
+                                project_submit_cb();
                             }),
                     )
                     .child(action_pill("✕", 0x21262D, move || {
                         query.set(String::new());
                         suggestions.set(Vec::new());
                     }))
-                    .child(action_pill("🧠 Inferir", 0x7C3AED, run_infer_cb)),
+                    .child(action_pill("Proyectar", 0x1D4ED8, project_btn_cb)),
             )
-            // Suggestions dropdown
+            // Suggestions dropdown (PPT matches first with ★ Sermón, then full RVR1960 below)
             .child(dynamic(move || {
                 let items = suggestions.get();
                 let sess = sess_pick.clone();
@@ -874,7 +814,7 @@ pub fn App() -> impl IntoElement {
                             .rounded(px(6.0))
                             .bg(color_from_rgb(0x1F2937))
                             .on_press(move || {
-                                if let Ok(tr) = s_item.project_passage_ids(s_id, e_id, now_ms()) {
+                                if let Ok(_tr) = s_item.project_passage_ids(s_id, e_id, now_ms()) {
                                     if let Ok(verses) = s_item.get_passage_verses(s_id, e_id) {
                                         let reference = format_passage_ref(&verses);
                                         status_line.set(format!("Proyectado: {reference}"));
@@ -886,7 +826,6 @@ pub fn App() -> impl IntoElement {
                                         }));
                                         blackout.set(false);
                                     }
-                                    let _ = tr;
                                 }
                                 suggestions.set(Vec::new());
                             })
@@ -913,14 +852,14 @@ pub fn App() -> impl IntoElement {
                     // Left: Scene Cue Rail
                     .child(
                         view()
-                            .w(px(270.0))
+                            .w(px(280.0))
                             .flex_col()
                             .gap(px(6.0))
                             .p(px(10.0))
                             .rounded(px(10.0))
                             .bg(color_from_rgb(0x161B22))
                             .child(
-                                text(move || format!("Guion de Escenas ({})", scenes.get().len()))
+                                text(move || format!("Guion de Diapositivas ({})", scenes.get().len()))
                                     .text_size(px(13.0))
                                     .text_color(color_from_rgb(0xF8FAFC)),
                             )
@@ -929,16 +868,20 @@ pub fn App() -> impl IntoElement {
                                     let list = scenes.get();
                                     let cur = active_scene_idx.get();
                                     let sess = sess_scene.clone();
+                                    let ap_sc = apply_scene.clone();
                                     let mut col = view().flex_col().gap(px(5.0));
                                     for sc in list {
                                         let is_cur = sc.index == cur;
                                         let s_jump = sess.clone();
+                                        let ap_item = ap_sc.clone();
                                         let id = sc.index;
                                         let title = format!("{}. {}", sc.index + 1, sc.title);
                                         let kind_badge = if sc.image_path.is_some() {
-                                            "🖼 Slide"
+                                            "🖼 Imagen".to_owned()
+                                        } else if sc.media_kind == "passage" {
+                                            format!("📖 {}", sc.subtitle)
                                         } else {
-                                            "📝 Escena"
+                                            "📝 Texto".to_owned()
                                         };
                                         col = col.child(
                                             view()
@@ -952,14 +895,12 @@ pub fn App() -> impl IntoElement {
                                                     color_from_rgb(0x1F2937)
                                                 })
                                                 .on_press(move || {
-                                                    if let Ok(Some(_)) =
+                                                    if let Ok(Some(tr)) =
                                                         s_jump.manual_jump(id, now_ms())
                                                     {
-                                                        active_scene_idx.set(id);
-                                                        projected.set(None);
-                                                        blackout.set(false);
+                                                        ap_item(&tr.deltas);
                                                         status_line
-                                                            .set(format!("Escena #{}", id + 1));
+                                                            .set(format!("Diapositiva #{}", id + 1));
                                                     }
                                                 })
                                                 .child(
@@ -984,7 +925,6 @@ pub fn App() -> impl IntoElement {
                             .flex_1()
                             .flex_col()
                             .gap(px(8.0))
-                            // Navigation & Stage control strip
                             .child(
                                 view()
                                     .flex_row()
@@ -992,28 +932,28 @@ pub fn App() -> impl IntoElement {
                                     .gap(px(6.0))
                                     .child({
                                         let s = sess_nav.clone();
+                                        let ap = apply_nav.clone();
                                         action_pill("◀ Anterior", 0x1E293B, move || {
                                             let cur = active_scene_idx.get();
                                             if cur > 0 {
                                                 let target = cur - 1;
-                                                if s.manual_jump(target, now_ms()).is_ok() {
-                                                    active_scene_idx.set(target);
-                                                    projected.set(None);
-                                                    blackout.set(false);
+                                                if let Ok(Some(tr)) = s.manual_jump(target, now_ms())
+                                                {
+                                                    ap(&tr.deltas);
                                                 }
                                             }
                                         })
                                     })
                                     .child({
                                         let s = sess_nav.clone();
+                                        let ap = apply_nav.clone();
                                         action_pill("Siguiente ▶", 0x1E293B, move || {
                                             let target = active_scene_idx.get() + 1;
-                                            if (target as usize) < scenes.get().len()
-                                                && s.manual_jump(target, now_ms()).is_ok()
-                                            {
-                                                active_scene_idx.set(target);
-                                                projected.set(None);
-                                                blackout.set(false);
+                                            if (target as usize) < scenes.get().len() {
+                                                if let Ok(Some(tr)) = s.manual_jump(target, now_ms())
+                                                {
+                                                    ap(&tr.deltas);
+                                                }
                                             }
                                         })
                                     })
@@ -1097,6 +1037,7 @@ pub fn App() -> impl IntoElement {
                                         scenes,
                                         active_scene_idx,
                                         template,
+                                        font_scale,
                                         blackout,
                                         cache_preview.clone(),
                                         true,
@@ -1111,56 +1052,101 @@ pub fn App() -> impl IntoElement {
                                     .child(template_pill(
                                         FfiTemplateId::CinematicStory,
                                         template,
-                                        sess_tpl.clone(),
+                                        font_scale,
+                                        sync_theme_tpl.clone(),
                                     ))
                                     .child(template_pill(
                                         FfiTemplateId::ExpositoryEditorial,
                                         template,
-                                        sess_tpl.clone(),
+                                        font_scale,
+                                        sync_theme_tpl.clone(),
                                     ))
                                     .child(template_pill(
                                         FfiTemplateId::PureMinimal,
                                         template,
-                                        sess_tpl.clone(),
+                                        font_scale,
+                                        sync_theme_tpl.clone(),
                                     ))
                                     .child(template_pill(
                                         FfiTemplateId::HighContrastStage,
                                         template,
-                                        sess_tpl.clone(),
+                                        font_scale,
+                                        sync_theme_tpl.clone(),
                                     )),
                             ),
                     ),
             )
-            // Row 4: Live Transcript + Observability Footer
+            // Row 4: Bottom Bar — Font Size (- / +) on the bottom-left + Status & Live Transcript
             .child(
                 view()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(12.0))
+                    // Bottom-left: Font Size controls (A- / % / A+)
                     .child(
-                        text(move || status_line.get())
-                            .text_size(px(11.0))
-                            .text_color(color_from_rgb(0x94A3B8)),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(action_pill("A−", 0x1E293B, move || {
+                                let next = (font_scale.get() - 0.1).clamp(0.6, 2.0);
+                                font_scale.set(next);
+                                sync_theme_minus(template.get(), next);
+                                status_line.set(format!(
+                                    "Tamaño de letra: {}%",
+                                    (next * 100.0).round() as i32
+                                ));
+                            }))
+                            .child(
+                                text(move || {
+                                    format!("Letra {}%", (font_scale.get() * 100.0).round() as i32)
+                                })
+                                .text_size(px(12.0))
+                                .text_color(color_from_rgb(0xE2E8F0)),
+                            )
+                            .child(action_pill("A+", 0x1E293B, move || {
+                                let next = (font_scale.get() + 0.1).clamp(0.6, 2.0);
+                                font_scale.set(next);
+                                sync_theme_plus(template.get(), next);
+                                status_line.set(format!(
+                                    "Tamaño de letra: {}%",
+                                    (next * 100.0).round() as i32
+                                ));
+                            })),
                     )
+                    // Center/Right: Status + Live Transcript
                     .child(
-                        text(move || {
-                            let tr = live_transcript.get();
-                            if tr.is_empty() {
-                                String::new()
-                            } else {
-                                format!("🎙 «{tr}»")
-                            }
-                        })
-                        .text_size(px(11.0))
-                        .text_color(color_from_rgb(0x38BDF8)),
+                        view()
+                            .flex_1()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(12.0))
+                            .child(
+                                text(move || status_line.get())
+                                    .text_size(px(11.0))
+                                    .text_color(color_from_rgb(0x94A3B8)),
+                            )
+                            .child(
+                                text(move || {
+                                    let tr = live_transcript.get();
+                                    if tr.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!("🎙 «{tr}»")
+                                    }
+                                })
+                                .text_size(px(11.0))
+                                .text_color(color_from_rgb(0x38BDF8)),
+                            ),
                     ),
             )
     };
 
     app_window()
         .id("main")
-        .title("KerygmaFlow — Assistant (Native nsh)")
+        .title("KerygmaFlow — Assistant")
         .default_size(size(px(1120.0), px(720.0)))
         .content(main_content)
 }
@@ -1182,7 +1168,8 @@ fn action_pill(label: &'static str, bg_hex: u32, on_click: impl Fn() + 'static) 
 fn template_pill(
     kind: FfiTemplateId,
     active: Signal<FfiTemplateId>,
-    sess: Arc<KerygmaSession>,
+    font_scale: Signal<f32>,
+    sync_theme: impl Fn(FfiTemplateId, f32) + 'static,
 ) -> impl IntoElement {
     view()
         .px(px(10.0))
@@ -1197,7 +1184,7 @@ fn template_pill(
         })
         .on_press(move || {
             active.set(kind);
-            let _ = sess.update_theme(default_theme_for_template(kind), now_ms());
+            sync_theme(kind, font_scale.get());
         })
         .child(
             text(template_label(kind))

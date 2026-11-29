@@ -73,6 +73,7 @@ pub fn import_document_with_assets(
     let mut raw_slides = match ext.as_str() {
         "pptx" => extract_pptx_slides(path, &slug, assets_root)?,
         "docx" => extract_docx_sections(path)?,
+        "pdf" => extract_pdf_pages(path, &slug, assets_root)?,
         "md" | "txt" => extract_markdown_sections(path)?,
         other => return Err(ImportError::UnsupportedFormat(other.to_string())),
     };
@@ -483,6 +484,140 @@ fn sanitize_slug(s: &str) -> String {
         trimmed
     }
 }
+
+fn extract_pdf_pages(
+    path: &Path,
+    slug: &str,
+    assets_root: Option<&Path>,
+) -> Result<Vec<RawSlide>, ImportError> {
+    // 1. On macOS, use native Quartz/PDFKit via python3 (or swift) to extract per-page text
+    //    and optionally render image-only pages to PNG so PDF slide decks work out of the box.
+    let out_dir = assets_root.map(|r| r.join(slug));
+    if let Some(ref d) = out_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let out_dir_str = out_dir
+        .as_ref()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    // Try `pdftotext` (poppler) or macOS `swift` PDFKit script
+    if let Ok(output) = Command::new("swift")
+        .args(["-e", PDFKIT_SWIFT_SCRIPT, "--"])
+        .arg(path)
+        .arg(&out_dir_str)
+        .output()
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let mut slides = Vec::new();
+            for (idx, block) in stdout.split("\n---KF_PAGE_BREAK---\n").enumerate() {
+                let trimmed = block.trim();
+                let mut lines = trimmed.lines().map(str::trim).filter(|l| !l.is_empty());
+                let first = lines.next().unwrap_or("");
+                let (img_abs, title, body) = if let Some(rest) = first.strip_prefix("IMG:") {
+                    let img_p = PathBuf::from(rest.trim());
+                    let t = lines
+                        .next()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("Diapositiva {}", idx + 1));
+                    let b = lines.collect::<Vec<_>>().join(" ");
+                    (Some(img_p), t, b)
+                } else if !first.is_empty() {
+                    let b = lines.collect::<Vec<_>>().join(" ");
+                    (None, first.to_string(), b)
+                } else {
+                    continue;
+                };
+                let image_asset_key = img_abs.as_ref().and_then(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| format!("{slug}/{n}"))
+                });
+                slides.push(RawSlide {
+                    title,
+                    body,
+                    image_asset_key,
+                    image_abs_path: img_abs,
+                });
+            }
+            if !slides.is_empty() {
+                return Ok(slides);
+            }
+        }
+    }
+
+    // Fallback: `pdftotext` (cross-platform Linux/Windows/macOS if installed)
+    if let Ok(output) = Command::new("pdftotext").arg(path).arg("-").output() {
+        if output.status.success() {
+            let full = String::from_utf8_lossy(&output.stdout);
+            let mut slides = Vec::new();
+            for (idx, page) in full.split('\u{000C}').enumerate() {
+                let lines: Vec<&str> = page
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if lines.is_empty() {
+                    continue;
+                }
+                let title = lines[0].to_string();
+                let body = lines[1..].join(" ");
+                slides.push(RawSlide {
+                    title: if title.is_empty() {
+                        format!("Página {}", idx + 1)
+                    } else {
+                        title
+                    },
+                    body,
+                    image_asset_key: None,
+                    image_abs_path: None,
+                });
+            }
+            if !slides.is_empty() {
+                return Ok(slides);
+            }
+        }
+    }
+
+    Err(ImportError::EmptyDocument)
+}
+
+const PDFKIT_SWIFT_SCRIPT: &str = r#"
+import Foundation
+import PDFKit
+import AppKit
+
+let args = CommandLine.arguments
+guard args.count >= 2 else { exit(1) }
+let pdfUrl = URL(fileURLWithPath: args[1])
+let outDir = args.count >= 3 ? args[2] : ""
+guard let doc = PDFDocument(url: pdfUrl) else { exit(2) }
+
+var blocks: [String] = []
+for i in 0..<doc.pageCount {
+    guard let page = doc.page(at: i) else { continue }
+    let txt = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if txt.count >= 15 || outDir.isEmpty {
+        blocks.append(txt.isEmpty ? "Diapositiva \(i + 1)" : txt)
+    } else {
+        let bounds = page.bounds(for: .mediaBox)
+        let scale: CGFloat = 2.0
+        let size = NSSize(width: bounds.width * scale, height: bounds.height * scale)
+        let img = page.thumbnail(of: size, for: .mediaBox)
+        if let tiff = img.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            let outFile = URL(fileURLWithPath: outDir).appendingPathComponent("page_\(i + 1).png")
+            try? png.write(to: outFile)
+            blocks.append("IMG:\(outFile.path)\n\(txt)")
+        } else {
+            blocks.append("Diapositiva \(i + 1)")
+        }
+    }
+}
+print(blocks.joined(separator: "\n---KF_PAGE_BREAK---\n"))
+"#;
 
 fn extract_distinctive_keywords(title: &str, body: &str) -> Vec<String> {
     const STOP: &[&str] = &[

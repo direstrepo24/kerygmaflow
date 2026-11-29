@@ -12,9 +12,7 @@ nsh-base = "0.7.2"
 env_logger = "0.11"
 image = "0.25"
 kf-ffi = { path = "../rust-core/crates/kf-ffi" }
-kf-domain = { path = "../rust-core/crates/kf-domain" }
 kf-bible = { path = "../rust-core/crates/kf-bible" }
-kf-llm-router = { path = "../rust-core/crates/kf-llm-router" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { version = "0.7.2", default-features = false, features = ["svg"] }

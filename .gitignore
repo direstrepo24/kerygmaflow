@@ -25,3 +25,5 @@ compose-app/composeApp/src/desktopMain/kotlin/uniffi/
 *.gguf
 *.bin
 kerygma-flow/docs/*.pptx
+kerygma-flow/docs/*.docx
+kerygma-flow/docs/*.pdf
