@@ -342,60 +342,21 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
             }
         }
 
-        // 2. Smart forward slide matching vs No-spoiler guard:
-        //    - In multi-slide PPTX presentations (`scenes.len() >= 5` with `ImageAsset` slides),
-        //      preachers sometimes skip or reorder a slide. If a future `ImageAsset` slide has a
-        //      STRONG distinctive match (>= 3 unique slide keywords, literal `TriggerPhrase`, or
-        //      exact `ScriptureRef`), advance cleanly forward to it instead of getting permanently
-        //      stuck on an earlier slide!
-        //    - Otherwise (smaller scripts / Passage scenes / weak overlaps), enforce strict No-Spoiler.
-        if parsed_ref.is_none() || self.sermon.scenes.len() >= 5 {
-            let mut best_future_pptx: Option<(SceneId, usize)> = None;
-            let mut spoiler_hit = false;
-
+        // 2. Strict No-spoiler guard: block implicit phrases belonging to future scenes (> N + 1),
+        //    NEVER block an explicit spoken Bible citation!
+        //    (To jump to another slide, the preacher uses explicit commands like "siguiente",
+        //    "a continuación", "miremos la siguiente imagen", or manual click — zero unexpected jumps.)
+        if parsed_ref.is_none() {
             for future_scene in self.sermon.scenes.iter().skip(next_idx + 1) {
-                if matches!(future_scene.media, SceneMedia::ImageAsset { .. })
-                    && self.sermon.scenes.len() >= 5
-                {
-                    let strength = strong_slide_match_score(
-                        &future_scene.cues,
-                        &norm,
-                        &tokens,
-                        parsed_ref,
-                        confidence,
+                if cues_match(&future_scene.cues, &norm, &tokens, None, confidence) {
+                    self.recent_chunks.clear();
+                    return self.record(
+                        timestamp_ms,
+                        scene_before,
+                        DecisionReason::SpoilerBlocked,
+                        Vec::new(),
                     );
-                    if strength >= 3
-                        && best_future_pptx.map_or(true, |(_, bs)| strength > bs)
-                    {
-                        best_future_pptx = Some((future_scene.index, strength));
-                    }
-                } else if parsed_ref.is_none()
-                    && cues_match(&future_scene.cues, &norm, &tokens, None, confidence)
-                {
-                    spoiler_hit = true;
                 }
-            }
-
-            if let Some((target_scene, _)) = best_future_pptx {
-                self.pending = None;
-                self.recent_chunks.clear();
-                let deltas = self.commit_scene(target_scene);
-                return self.record(
-                    timestamp_ms,
-                    scene_before,
-                    DecisionReason::SceneAdvanced,
-                    deltas,
-                );
-            }
-
-            if spoiler_hit {
-                self.recent_chunks.clear();
-                return self.record(
-                    timestamp_ms,
-                    scene_before,
-                    DecisionReason::SpoilerBlocked,
-                    Vec::new(),
-                );
             }
         }
 
@@ -533,14 +494,17 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
                         let t_norm = normalize_spanish(&s.title);
                         !t_norm.is_empty() && (t_norm == norm || t_norm.contains(&norm))
                     });
-            // In sermon-subgraph mode, require >= 3 hits without intent (or >= 2 with explicit intent);
-            // in global mode, require explicit intent or >= 4 hits.
+            // Connector-driven precision:
+            // - When `require_intent_for_idea_match` is true (default), spontaneous verse projection
+            //   requires an explicit biblical connector ("la Escritura dice", "la palabra de Dios",
+            //   "la Biblia nos enseña", "escrito está") so free-form talk NEVER triggers accidental verses.
+            // - With a connector: >= 2 hits inside the PPTX CSR subgraph, or >= 2 strong hits globally.
             let enough_evidence = if has_intent {
                 hits >= 2
-            } else if from_sermon_scope {
-                hits >= 3 || (self.bible.borrow().verse_count() < 500 && hits >= 2)
+            } else if !self.config.require_intent_for_idea_match {
+                hits >= 2
             } else {
-                hits >= 4
+                false
             };
             if !is_current_title_echo && enough_evidence && (from_sermon_scope || allow_global_search) {
                 // Only block as spoiler when NOT explicitly requested via intent trigger.
@@ -822,7 +786,14 @@ enum VoiceNavCommand {
 /// Detects explicit Spanish voice navigation commands to return to or advance the slide deck.
 fn detect_voice_nav_command(norm_text: &str) -> Option<VoiceNavCommand> {
     const NEXT_CMDS: &[&str] = &[
+        "miremos la siguiente imagen",
+        "miremos la siguiente diapositiva",
+        "veamos la siguiente imagen",
+        "veamos la siguiente diapositiva",
+        "pasemos a la siguiente imagen",
+        "pasemos a la siguiente diapositiva",
         "en la siguiente diapositiva",
+        "en la siguiente imagen",
         "continuemos en la siguiente",
         "pasemos a la siguiente",
         "siguiente diapositiva",
@@ -837,6 +808,7 @@ fn detect_voice_nav_command(norm_text: &str) -> Option<VoiceNavCommand> {
         "sigamos",
     ];
     const PREV_CMDS: &[&str] = &[
+        "miremos la imagen anterior",
         "diapositiva anterior",
         "imagen anterior",
         "lamina anterior",
@@ -851,6 +823,7 @@ fn detect_voice_nav_command(norm_text: &str) -> Option<VoiceNavCommand> {
         "volver a la presentacion",
         "volvamos a la imagen",
         "volver a la imagen",
+        "miremos la imagen",
         "muestra la imagen",
         "mostrar la imagen",
         "mostrar imagen",
@@ -902,10 +875,16 @@ fn has_emphasis_trigger(norm_text: &str) -> bool {
 /// Explicit Spanish preacher intent phrases that arm spontaneous scripture idea search.
 const INTENT_TRIGGERS: &[&str] = &[
     "en la palabra de dios dice",
+    "la palabra de dios nos dice",
     "la palabra de dios dice",
+    "la palabra de dios ensena",
     "en la palabra de dios",
+    "la palabra de dios",
+    "la escritura nos dice",
     "en la escritura dice",
     "la escritura dice",
+    "la biblia nos ensena",
+    "la biblia nos dice",
     "en la biblia dice",
     "la biblia dice",
     "en la escritura",
@@ -943,47 +922,6 @@ pub fn extract_intent_clause(norm_text: &str) -> Option<&str> {
         }
     }
     None
-}
-
-fn strong_slide_match_score(
-    cues: &[Cue],
-    norm_transcript: &str,
-    tokens: &[String],
-    parsed_ref: Option<(VerseId, VerseId)>,
-    confidence: f32,
-) -> usize {
-    let mut best = 0usize;
-    for cue in cues {
-        if confidence < cue.min_confidence {
-            continue;
-        }
-        match &cue.kind {
-            CueKind::ScriptureRef { start_id, end_id } => {
-                if parsed_ref == Some((*start_id, *end_id)) {
-                    best = best.max(5);
-                }
-            }
-            CueKind::TriggerPhrase(phrase) => {
-                let norm_phrase = normalize_spanish(phrase);
-                if norm_phrase.split_whitespace().count() >= 3
-                    && norm_transcript.contains(&norm_phrase)
-                {
-                    best = best.max(4);
-                }
-            }
-            CueKind::KeywordSequence(kws) => {
-                let matched_count = kws
-                    .iter()
-                    .filter(|kw| {
-                        let norm_kw = normalize_spanish(kw);
-                        tokens.iter().any(|t| *t == norm_kw)
-                    })
-                    .count();
-                best = best.max(matched_count);
-            }
-        }
-    }
-    best
 }
 
 fn cues_match(

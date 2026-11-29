@@ -396,7 +396,7 @@ impl BibleStore {
             }
 
             // Proximity & order bonus: tighter span and monotonic order boost exact/paraphrased quotes.
-            let mut bonus = (exact_hits as f32) * 1.8;
+            let mut bonus = (exact_hits as f32) * 0.8;
             if positions.len() >= 2 {
                 let mut ordered_pairs = 0usize;
                 for w in positions.windows(2) {
