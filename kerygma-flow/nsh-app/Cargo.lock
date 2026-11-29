@@ -2815,6 +2815,7 @@ version = "0.1.0"
 dependencies = [
  "env_logger",
  "image",
+ "kf-audio-stt",
  "kf-bible",
  "kf-domain",
  "kf-ffi",

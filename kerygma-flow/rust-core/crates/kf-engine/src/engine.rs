@@ -916,6 +916,11 @@ pub fn extract_intent_clause(norm_text: &str) -> Option<&str> {
     for trigger in INTENT_TRIGGERS {
         if let Some(idx) = norm_text.find(trigger) {
             let after = norm_text[idx + trigger.len()..].trim();
+            // Do not strip "la palabra de dios" when it is the subject of a verse itself
+            // (e.g. "la palabra de dios es viva y eficaz" -> Hebreos 4:12).
+            if *trigger == "la palabra de dios" && after.starts_with("es ") {
+                return None;
+            }
             if !after.is_empty() {
                 return Some(after);
             }

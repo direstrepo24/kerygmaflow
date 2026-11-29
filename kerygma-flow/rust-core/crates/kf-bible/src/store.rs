@@ -307,6 +307,24 @@ impl BibleStore {
                 matched_verses.insert(vid);
             }
 
+            // Spanish STT phonetic fallback (betacismo B <-> V): e.g. Whisper hears "viva" as "biba"
+            if matched_verses.is_empty() && (qterm.contains('b') || qterm.contains('v')) {
+                let swapped_v: String = qterm.replace('b', "v");
+                if swapped_v != *qterm {
+                    for vid in self.search_term(&swapped_v) {
+                        matched_verses.insert(vid);
+                    }
+                }
+                if matched_verses.is_empty() {
+                    let swapped_b: String = qterm.replace('v', "b");
+                    if swapped_b != *qterm {
+                        for vid in self.search_term(&swapped_b) {
+                            matched_verses.insert(vid);
+                        }
+                    }
+                }
+            }
+
             // Expand biblical synonyms
             for &(key, syns) in SYNONYMS {
                 if key == qterm.as_str() {

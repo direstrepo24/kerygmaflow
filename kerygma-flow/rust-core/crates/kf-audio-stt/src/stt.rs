@@ -100,7 +100,7 @@ impl SttEngine for WhisperStt {
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
         params.set_initial_prompt(
-            "Predicación bíblica en español: Génesis, Salmos, Isaías, Juan, Romanos, Corintios, Efesios, Filipenses, primera de Juan, Apocalipsis, capítulo, versículo.",
+            "La Biblia, la Escritura dice, la palabra de Dios es viva y eficaz, amó Dios al mundo, escrito está, espíritu, alma y cuerpo, a continuación, siguiente imagen, siguiente diapositiva, volvamos a la imagen, Génesis, Salmos, Isaías, Mateo, Juan, Romanos, Corintios, Efesios, Filipenses, Tesalonicenses, Hebreos, Apocalipsis.",
         );
 
         state

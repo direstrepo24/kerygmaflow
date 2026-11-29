@@ -178,12 +178,12 @@ impl GemmaRouterHandle {
     pub fn classify_intent(&self, ctx: &GraphRagContext) -> Result<RouterAction, LlmRouterError> {
         // Single `user` turn (native Gemma 3 IT template) + GBNF `json_object` constraint + few-shot.
         let mut prompt = String::from(concat!(
-            "Eres un asistente de predicación bíblica. Clasifica lo que dijo el predicador y responde SOLO un JSON válido.\n",
+            "Eres un asistente de predicación bíblica. La entrada proviene de transcripción de voz en español (puede tener pequeños errores fonéticos). Clasifica lo que dijo el predicador y responde SOLO un JSON válido.\n",
             "Reglas:\n",
-            "- Si cita o parafrasea cualquier versículo conocido de la Biblia (aunque esté incompleto), responde: {\"action\":\"project_verse\",\"reference\":\"Libro Cap:Ver\"}.\n",
+            "- Si cita o parafrasea cualquier versículo conocido de la Biblia (aunque esté incompleto o con errores fonéticos de voz), responde: {\"action\":\"project_verse\",\"reference\":\"Libro Cap:Ver\"}.\n",
             "- Si pide avanzar o introduce el tema de la siguiente diapositiva, responde: {\"action\":\"next_slide\"}.\n",
             "- Si pide volver a la diapositiva o quitar el versículo, responde: {\"action\":\"return_to_slide\"}.\n",
-            "- Si pide observar o enfatizar una palabra del versículo activo, responde: {\"action\":\"highlight\",\"word\":\"palabra\"}.\n",
+            "- SOLO si el predicador dice literalmente 'observemos', 'miremos esa palabra' o 'subrayemos', responde: {\"action\":\"highlight\",\"word\":\"palabra\"}.\n",
             "- Si es solo un saludo o comentario general sin relación bíblica ni de diapositiva, responde: {\"action\":\"none\"}.\n\n",
             "Ejemplos:\n",
             "Predicador: \"porque tanto amó Dios\" -> {\"action\":\"project_verse\",\"reference\":\"Juan 3:16\"}\n",
