@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kf_ffi::{
-    FfiSceneSummary, FfiStageDelta, FfiTemplateId, FfiThemeConfig, FfiVerse, FfiVerseSuggestion,
-    KerygmaSession, default_theme_for_template,
+    FfiSceneSummary, FfiStageDelta, FfiStageServerInfo, FfiTemplateId, FfiThemeConfig, FfiVerse,
+    FfiVerseSuggestion, KerygmaSession, default_theme_for_template,
 };
 use nsh_core::desktop::WindowMode;
 use nsh_core::element::desktop::{displays, window as app_window};
@@ -41,6 +41,37 @@ fn load_slide_rgba(cache: &RgbaSlideCache, path: &str) -> Option<(u32, u32, Arc<
         guard.insert(path.to_owned(), decoded.clone());
     }
     decoded
+}
+
+/// Renders a crisp RGBA bitmap (with 2-module white quiet zone) from `FfiStageServerInfo` QR matrix.
+fn build_qr_rgba(info: &FfiStageServerInfo, scale: u32) -> Option<ImageSrc> {
+    let n = info.qr_size;
+    if n == 0 || info.qr_modules.len() < (n * n) as usize {
+        return None;
+    }
+    let quiet = 2u32;
+    let total_mods = n + quiet * 2;
+    let dim = total_mods * scale;
+    let mut pixels = vec![255u8; (dim * dim * 4) as usize];
+
+    for my in 0..n {
+        for mx in 0..n {
+            if info.qr_modules[(my * n + mx) as usize] {
+                let x0 = (mx + quiet) * scale;
+                let y0 = (my + quiet) * scale;
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let idx = (((y0 + dy) * dim + (x0 + dx)) * 4) as usize;
+                        pixels[idx] = 11;
+                        pixels[idx + 1] = 14;
+                        pixels[idx + 2] = 20;
+                        pixels[idx + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    Some(ImageSrc::rgba(dim, dim, pixels))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -252,7 +283,7 @@ pub fn App() -> impl IntoElement {
         .expect("Failed to initialize KerygmaSession");
 
     // Auto-start Wi-Fi WebSocket /stage server on port 8787 so tablets/projectors can connect right away
-    let initial_ws_url = session.start_stage_server(8787).ok().map(|info| info.url);
+    let initial_ws_info = session.start_stage_server(8787).ok();
 
     let initial_scenes = session.get_scenes().unwrap_or_default();
     let initial_versions = session.list_bible_versions();
@@ -279,7 +310,8 @@ pub fn App() -> impl IntoElement {
     let versions = signal(initial_versions);
     let active_version = signal(initial_translation);
     let scope_size = signal(session.sermon_scope_size());
-    let ws_url = signal(initial_ws_url);
+    let ws_info = signal(initial_ws_info);
+    let qr_panel_open = signal(false);
     let status_line = signal(format!(
         "Listo · {} versículos RVR1960 · Motor determinístico (0% LLM)",
         initial_verse_count
@@ -517,15 +549,15 @@ pub fn App() -> impl IntoElement {
     let toggle_ws = {
         let sess = session.clone();
         move || {
-            if ws_url.get().is_some() {
+            if ws_info.get().is_some() {
                 let _ = sess.stop_stage_server();
-                ws_url.set(None);
-                status_line.set("📡 Servidor /stage detenido".to_owned());
+                ws_info.set(None);
+                status_line.set("📡 Servidor WebSocket /stage detenido".to_owned());
             } else {
                 match sess.start_stage_server(8787) {
                     Ok(info) => {
                         let url = info.url.clone();
-                        ws_url.set(Some(url.clone()));
+                        ws_info.set(Some(info));
                         status_line.set(format!("📡 WebSocket /stage activo en {url}"));
                     }
                     Err(e) => status_line.set(format!("⚠ Error WebSocket: {e}")),
@@ -626,9 +658,9 @@ pub fn App() -> impl IntoElement {
                                         "{} pantalla(s) · Índice PPT: {} vers. · {}",
                                         n_disp,
                                         sc,
-                                        ws_url
+                                        ws_info
                                             .get()
-                                            .map(|u| format!("Web: {u}"))
+                                            .map(|i| format!("Web: {}", i.url))
                                             .unwrap_or_else(|| "Web: OFF".to_owned())
                                     )
                                 })
@@ -686,19 +718,21 @@ pub fn App() -> impl IntoElement {
                                     .py(px(6.0))
                                     .rounded(px(7.0))
                                     .bg(move || {
-                                        if ws_url.get().is_some() {
+                                        if qr_panel_open.get() {
+                                            color_from_rgb(0x0D9488)
+                                        } else if ws_info.get().is_some() {
                                             color_from_rgb(0x0F766E)
                                         } else {
                                             color_from_rgb(0x1E293B)
                                         }
                                     })
-                                    .on_press(toggle_ws_cb)
+                                    .on_press(move || qr_panel_open.update(|v| *v = !*v))
                                     .child(
                                         text(move || {
-                                            if ws_url.get().is_some() {
-                                                "📡 /stage ON"
+                                            if ws_info.get().is_some() {
+                                                "📡 Stage QR ●"
                                             } else {
-                                                "📡 /stage OFF"
+                                                "📡 Stage QR ○"
                                             }
                                         })
                                         .text_size(px(12.0))
@@ -760,6 +794,102 @@ pub fn App() -> impl IntoElement {
                             ),
                     ),
             )
+            // Optional Stage WebSocket QR Panel (toggle ON/OFF, scan QR, Copy URL, Open in Browser)
+            .child(dynamic(move || {
+                if !qr_panel_open.get() {
+                    return view().into_element();
+                }
+                let toggle_ws_panel = toggle_ws_cb.clone();
+                let cur_info = ws_info.get();
+
+                let mut panel = view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(14.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(color_from_rgb(0x161B22));
+
+                if let Some(info) = cur_info {
+                    let url_copy = info.url.clone();
+                    let url_open = info.url.clone();
+                    let qr_src = build_qr_rgba(&info, 5);
+                    if let Some(src) = qr_src {
+                        panel = panel.child(
+                            view()
+                                .w(px(136.0))
+                                .h(px(136.0))
+                                .rounded(px(8.0))
+                                .overflow_hidden()
+                                .bg(color_from_rgb(0xFFFFFF))
+                                .child(
+                                    image(src)
+                                        .w(px(136.0))
+                                        .h(px(136.0))
+                                        .object_fit(ResizeMode::Contain),
+                                ),
+                        );
+                    }
+                    panel = panel.child(
+                        view()
+                            .flex_1()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                text("● Stage WebSocket ACTIVO (escanea el QR desde tablet, TV o navegador)")
+                                    .text_size(px(13.0))
+                                    .text_color(color_from_rgb(0x34D399)),
+                            )
+                            .child(
+                                text(info.url.clone())
+                                    .text_size(px(14.0))
+                                    .text_color(color_from_rgb(0xF8FAFC)),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(action_pill("📋 Copiar URL", 0x1D4ED8, move || {
+                                        let _ = set_clipboard(url_copy.clone());
+                                        status_line.set(format!("✓ URL copiada: {url_copy}"));
+                                    }))
+                                    .child(action_pill("🌐 Abrir en Navegador", 0x0F766E, move || {
+                                        let _ = open_url(url_open.clone());
+                                    }))
+                                    .child(action_pill("⏹ Desactivar Stage", 0x991B1B, toggle_ws_panel))
+                                    .child(action_pill("Cerrar", 0x334155, move || {
+                                        qr_panel_open.set(false);
+                                    })),
+                            ),
+                    );
+                } else {
+                    panel = panel.child(
+                        view()
+                            .flex_1()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text("○ Stage WebSocket INACTIVO — actívalo para proyectar por Wi-Fi con QR")
+                                    .text_size(px(13.0))
+                                    .text_color(color_from_rgb(0x94A3B8)),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .child(action_pill("▶ Activar Stage (8787)", 0x0F766E, toggle_ws_panel))
+                                    .child(action_pill("Cerrar", 0x334155, move || {
+                                        qr_panel_open.set(false);
+                                    })),
+                            ),
+                    );
+                }
+
+                panel.into_element()
+            }))
             // Row 2: Instant Two-Tier Bible Search Bar (PPT priority + full RVR1960)
             .child(
                 view()
