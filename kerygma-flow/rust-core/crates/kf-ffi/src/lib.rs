@@ -884,8 +884,27 @@ fn process_transcript_with_graph_rag(
             return Some(tr);
         }
 
-        // Only invoke Gemma 3 1B Graph-RAG when not frozen and utterance has >= 3 words
-        if eng.is_frozen() || transcript.split_whitespace().count() < 3 {
+        // Only invoke Gemma 3 1B Graph-RAG when not frozen, utterance has >= 3 words,
+        // and it is NOT a bare intro connector waiting for the next speech chunk
+        // (e.g. "la palabra de Dios nos dice" by itself must wait for the verse clause!).
+        let norm_t = kf_bible::normalize_spanish(transcript);
+        let is_bare_connector = matches!(
+            norm_t.as_str(),
+            "la palabra de dios"
+                | "la palabra de dios dice"
+                | "la palabra de dios nos dice"
+                | "en la palabra de dios"
+                | "en la palabra de dios dice"
+                | "la escritura dice"
+                | "la escritura nos dice"
+                | "en la escritura dice"
+                | "la biblia dice"
+                | "la biblia nos dice"
+                | "la biblia nos ensena"
+                | "escrito esta"
+                | "esta escrito"
+        );
+        if eng.is_frozen() || is_bare_connector || transcript.split_whitespace().count() < 3 {
             return Some(tr);
         }
 

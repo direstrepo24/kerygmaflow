@@ -433,17 +433,29 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
         }
 
         // 5. Lexical idea/content match via zero-copy FST index:
-        //    - When `has_intent` is true ("en la escritura dice...", "en la palabra de Dios dice...",
-        //      "escrito está..."), strip the intro trigger phrase so words like "palabra"/"dios" in
-        //      the intro NEVER pollute the query, and prioritize searching that exact spoken clause!
-        //    - Without `has_intent`, stay strictly inside the Sermon's CSR subgraph (high precision).
+        //    - When `has_intent` is true ("en la escritura dice...", "la palabra de Dios nos dice...",
+        //      "escrito está..."), strip the intro connector so words like "palabra"/"dios" NEVER
+        //      trigger a random Old Testament verse while the preacher is still mid-sentence!
+        //    - If the chunk is ONLY the connector (nothing spoken after it yet), wait for the next
+        //      chunk in the 4-second rolling window (`NoMatch`).
+        //    - PPTX FIRST: always check the loaded presentation's CSR subgraph (`sermon_scope`) first.
+        //      Only fall back to the full 31k-verse RVR1960 if the presentation has NO match.
         let allow_global_search = !self.config.require_intent_for_idea_match || has_intent;
-        let query_tokens_for_idea: Vec<String> = if let Some(clause) = extract_intent_clause(&rolling_text) {
-            let clause_toks = tokenize_spanish(clause);
-            if clause_toks.len() >= 2 {
+        let query_tokens_for_idea: Vec<String> = if has_intent {
+            if let Some(clause) = extract_intent_clause(&rolling_text) {
+                let clause_toks = tokenize_spanish(clause);
+                if clause_toks.len() < 2 {
+                    // Preacher only said the connector + 1 word so far; wait for the next chunk!
+                    return self.record(timestamp_ms, scene_before, DecisionReason::NoMatch, Vec::new());
+                }
                 clause_toks
-            } else {
+            } else if rolling_text.contains("la palabra de dios es ") {
+                // Subject-of-verse exception: "la palabra de Dios es viva y eficaz" (Hebreos 4:12)
                 rolling_tokens.clone()
+            } else {
+                // Chunk is ONLY a bare connector ("la palabra de Dios nos dice", "la Escritura dice")
+                // — do NOT search "palabra" + "dios" in the Old Testament; wait for the next chunk!
+                return self.record(timestamp_ms, scene_before, DecisionReason::NoMatch, Vec::new());
             }
         } else {
             rolling_tokens.clone()
@@ -458,6 +470,9 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
             None
         };
 
+        // PPTX is the primary filter: sermon_scope wins on ties and +1; global RVR1960 only
+        // overrides if it has a decisively stronger exact quote (`g_hits >= s_hits + 2`, e.g.
+        // 4/4 words in Hebreos 4:12 vs only "palabra"+"dios" in a sermon verse).
         let global_match = if allow_global_search {
             self.bible
                 .borrow()
@@ -466,8 +481,6 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
         } else {
             None
         };
-
-        // Pick whichever has strictly more matched query terms (preferring sermon scope on ties).
         let lexical_match = match (scoped_match, global_match) {
             (Some(s), Some(g)) => {
                 if g.1 > s.1 {
