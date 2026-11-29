@@ -365,7 +365,7 @@ pub fn App() -> impl IntoElement {
                 suggestions.set(Vec::new());
                 return;
             }
-            if let Ok(found) = sess.suggest_verses(trimmed.to_owned(), 6) {
+            if let Ok(found) = sess.suggest_verses(trimmed.to_owned(), 8) {
                 suggestions.set(found);
             }
         }

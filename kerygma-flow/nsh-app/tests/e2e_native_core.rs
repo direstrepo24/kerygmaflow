@@ -151,22 +151,105 @@ fn e2e_full_kerygma_session_graph_rag_pptx_and_stage() {
             img_path
         );
 
-        // Project a verse from the presentation, then return to slide and advance via voice
+        // Verify two-tier search WITH PPTX loaded: searching a word/theme outside PPTX
+        // still returns global RVR1960 results (`in_sermon == false`) below any sermon matches.
+        let outside_sugs = session
+            .suggest_verses("viva eficaz".to_owned(), 8)
+            .expect("suggest_verses outside PPTX");
+        assert!(
+            outside_sugs.iter().any(|s| !s.in_sermon && s.reference_label.contains("Hebreos 4:12")),
+            "Búsqueda fuera del PPTX debe devolver Hebreos 4:12 en RVR1960 global: {:?}",
+            outside_sugs
+                .iter()
+                .map(|s| (&s.reference_label, s.in_sermon))
+                .collect::<Vec<_>>()
+        );
+        let theme_sugs = session
+            .suggest_verses("perdon".to_owned(), 8)
+            .expect("suggest_verses theme perdon");
+        assert!(
+            theme_sugs.iter().any(|s| !s.in_sermon),
+            "Búsqueda por tema 'perdon' debe devolver versículos de RVR1960 fuera del PPTX"
+        );
+        println!(
+            "[E2E] Búsqueda 2 niveles con PPTX cargado OK: 'viva eficaz' -> {} resultados, 'perdon' -> {} resultados (sermón + global)",
+            outside_sugs.len(),
+            theme_sugs.len()
+        );
+
+        // Verify intent triggers with intro noise ("en la palabra de Dios dice...", "escrito está...", "en la escritura dice...")
+        let tr_intent1 = session
+            .infer_semantic_query(
+                "en la palabra de Dios dice que todo lo puedo en Cristo".to_owned(),
+                3400,
+            )
+            .expect("intent trigger 1");
+        let (s1, e1) = tr_intent1
+            .deltas
+            .iter()
+            .find_map(|d| match d {
+                FfiStageDelta::ShowPassage { start_id, end_id } => Some((*start_id, *end_id)),
+                _ => None,
+            })
+            .expect("Debe proyectar Filipenses 4:13");
+        let v1 = &session.get_passage_verses(s1, e1).unwrap()[0];
+        assert_eq!((v1.book_name.as_str(), v1.chapter, v1.verse), ("Filipenses", 4, 13));
+
+        let tr_intent2 = session
+            .infer_semantic_query(
+                "escrito está no solo de pan vivirá el hombre".to_owned(),
+                3450,
+            )
+            .expect("intent trigger 2");
+        let (s2, e2) = tr_intent2
+            .deltas
+            .iter()
+            .find_map(|d| match d {
+                FfiStageDelta::ShowPassage { start_id, end_id } => Some((*start_id, *end_id)),
+                _ => None,
+            })
+            .expect("Debe proyectar Mateo 4:4 o Lucas 4:4");
+        let v2 = &session.get_passage_verses(s2, e2).unwrap()[0];
+        assert!(
+            (v2.book_name == "Mateo" && v2.chapter == 4 && v2.verse == 4)
+                || (v2.book_name == "Lucas" && v2.chapter == 4 && v2.verse == 4)
+                || (v2.book_name == "Deuteronomio" && v2.chapter == 8 && v2.verse == 3),
+            "Versículo inesperado para 'escrito está no solo de pan vivirá el hombre': {} {}:{}",
+            v2.book_name,
+            v2.chapter,
+            v2.verse
+        );
+        println!(
+            "[E2E] Disparadores de intención OK: 'en la palabra de Dios dice...' -> Fil 4:13, 'escrito está...' -> {} {}:{}",
+            v2.book_name, v2.chapter, v2.verse
+        );
+
+        // Project a verse from the presentation, then return to slide and advance via voice commands
         let tr_v = session
-            .infer_semantic_query("espíritu alma y cuerpo".to_owned(), 3500)
+            .infer_semantic_query("en la escritura dice espíritu alma y cuerpo".to_owned(), 3500)
             .expect("infer verse in sermon");
         assert!(tr_v.deltas.iter().any(|d| matches!(d, FfiStageDelta::ShowPassage { .. })));
 
         let tr_back = session
-            .ingest_transcript("volvamos a la diapositiva".to_owned(), 0.95, 3800)
-            .expect("voice return to slide");
+            .infer_semantic_query("volvamos a la imagen".to_owned(), 3800)
+            .expect("voice return to image");
         assert!(tr_back.deltas.iter().any(|d| matches!(d, FfiStageDelta::ClearOverlay)));
 
-        let tr_next = session
-            .ingest_transcript("sigamos con la siguiente diapositiva".to_owned(), 0.95, 4600)
-            .expect("voice next slide");
-        assert_eq!(tr_next.scene_after, 1, "Debe avanzar a la diapositiva #2");
-        println!("[E2E] Flujo completo PPTX -> Versículo -> Volver a Slide -> Siguiente (escena {}) OK", tr_next.scene_after + 1);
+        let tr_next1 = session
+            .infer_semantic_query("continuemos".to_owned(), 4600)
+            .expect("voice continuemos");
+        assert_eq!(tr_next1.scene_after, 1, "Debe avanzar a la diapositiva #2");
+
+        let tr_next2 = session
+            .infer_semantic_query("en la siguiente diapositiva".to_owned(), 5400)
+            .expect("voice en la siguiente diapositiva");
+        assert_eq!(tr_next2.scene_after, 2, "Debe avanzar a la diapositiva #3");
+
+        let tr_next3 = session
+            .infer_semantic_query("siguiente imagen".to_owned(), 6200)
+            .expect("voice siguiente imagen");
+        assert_eq!(tr_next3.scene_after, 3, "Debe avanzar a la diapositiva #4");
+        println!("[E2E] Comandos 'volvamos a la imagen' / 'continuemos' / 'en la siguiente diapositiva' / 'siguiente imagen' OK (escena {})", tr_next3.scene_after + 1);
     }
 
     let _ = session.stop_llm_router();

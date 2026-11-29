@@ -431,16 +431,26 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
         }
 
         // 5. Lexical idea/content match via zero-copy FST index:
-        //    - When `has_intent` is true ("la biblia dice...", "en la escritura..."), search the
-        //      full Bible so explicit spontaneous quotes (like 1 Tes 5:23) are never shadowed by
-        //      weaker 2-word overlaps inside the sermon subgraph.
+        //    - When `has_intent` is true ("en la escritura dice...", "en la palabra de Dios dice...",
+        //      "escrito está..."), strip the intro trigger phrase so words like "palabra"/"dios" in
+        //      the intro NEVER pollute the query, and prioritize searching that exact spoken clause!
         //    - Without `has_intent`, stay strictly inside the Sermon's CSR subgraph (high precision).
         let allow_global_search = !self.config.require_intent_for_idea_match || has_intent;
+        let query_tokens_for_idea: Vec<String> = if let Some(clause) = extract_intent_clause(&rolling_text) {
+            let clause_toks = tokenize_spanish(clause);
+            if clause_toks.len() >= 2 {
+                clause_toks
+            } else {
+                rolling_tokens.clone()
+            }
+        } else {
+            rolling_tokens.clone()
+        };
 
         let scoped_match = if !self.sermon_scope.is_empty() {
             self.bible
                 .borrow()
-                .find_best_lexical_match_in_scope(&rolling_tokens, Some(&self.sermon_scope))
+                .find_best_lexical_match_in_scope(&query_tokens_for_idea, Some(&self.sermon_scope))
                 .map(|(vid, hits)| (vid, hits, true))
         } else {
             None
@@ -449,7 +459,7 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
         let global_match = if allow_global_search {
             self.bible
                 .borrow()
-                .find_best_lexical_match_in_scope(&rolling_tokens, None)
+                .find_best_lexical_match_in_scope(&query_tokens_for_idea, None)
                 .map(|(vid, hits)| (vid, hits, false))
         } else {
             None
@@ -751,25 +761,40 @@ enum VoiceNavCommand {
 /// Detects explicit Spanish voice navigation commands to return to or advance the slide deck.
 fn detect_voice_nav_command(norm_text: &str) -> Option<VoiceNavCommand> {
     const NEXT_CMDS: &[&str] = &[
-        "sigamos",
+        "en la siguiente diapositiva",
         "continuemos en la siguiente",
-        "siguiente diapositiva",
         "pasemos a la siguiente",
+        "siguiente diapositiva",
+        "la siguiente imagen",
+        "siguiente imagen",
         "siguiente lamina",
+        "siguiente slide",
         "a continuacion",
-        "siguiente",
-        "avancemos",
         "continuemos",
+        "avancemos",
+        "siguiente",
+        "sigamos",
     ];
     const PREV_CMDS: &[&str] = &[
         "diapositiva anterior",
+        "imagen anterior",
+        "lamina anterior",
         "regresemos a la anterior",
         "volver a la anterior",
     ];
     const RETURN_CMDS: &[&str] = &[
         "volvamos a la diapositiva",
         "volver a la diapositiva",
+        "regresa a la diapositiva",
         "volvamos a la presentacion",
+        "volver a la presentacion",
+        "volvamos a la imagen",
+        "volver a la imagen",
+        "muestra la imagen",
+        "mostrar la imagen",
+        "mostrar imagen",
+        "volvamos al slide",
+        "volver al slide",
         "quita el versiculo",
         "quitar versiculo",
     ];
@@ -814,26 +839,49 @@ fn has_emphasis_trigger(norm_text: &str) -> bool {
 }
 
 /// Explicit Spanish preacher intent phrases that arm spontaneous scripture idea search.
+const INTENT_TRIGGERS: &[&str] = &[
+    "en la palabra de dios dice",
+    "la palabra de dios dice",
+    "en la palabra de dios",
+    "en la escritura dice",
+    "la escritura dice",
+    "en la biblia dice",
+    "la biblia dice",
+    "en la escritura",
+    "la escritura",
+    "en la biblia",
+    "la palabra dice",
+    "dice la palabra",
+    "como esta escrito",
+    "escrito esta",
+    "esta escrito",
+    "dice el senor",
+    "dice dios",
+    "vamos a ver",
+    "leamos",
+    "abramos",
+    "veamos",
+    "busquemos",
+    "recordemos",
+];
+
 fn has_intent_trigger(norm_text: &str) -> bool {
-    const TRIGGERS: &[&str] = &[
-        "vamos a ver",
-        "en la escritura",
-        "la escritura",
-        "la biblia dice",
-        "en la biblia",
-        "la palabra dice",
-        "dice la palabra",
-        "como esta escrito",
-        "esta escrito",
-        "dice el senor",
-        "dice dios",
-        "leamos",
-        "abramos",
-        "veamos",
-        "busquemos",
-        "recordemos",
-    ];
-    TRIGGERS.iter().any(|t| norm_text.contains(t))
+    INTENT_TRIGGERS.iter().any(|t| norm_text.contains(t))
+}
+
+/// Extracts the spoken scripture clause *after* an explicit intent trigger
+/// (e.g. `"en la palabra de dios dice que no temas"` -> `Some("que no temas")`),
+/// so words like `"palabra"` or `"dios"` in the intro never pollute the FST query.
+pub fn extract_intent_clause(norm_text: &str) -> Option<&str> {
+    for trigger in INTENT_TRIGGERS {
+        if let Some(idx) = norm_text.find(trigger) {
+            let after = norm_text[idx + trigger.len()..].trim();
+            if !after.is_empty() {
+                return Some(after);
+            }
+        }
+    }
+    None
 }
 
 fn cues_match(

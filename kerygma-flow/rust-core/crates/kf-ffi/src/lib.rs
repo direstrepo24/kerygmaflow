@@ -754,6 +754,29 @@ impl KerygmaSession {
             .into());
         }
 
+        // Stage 0: Explicit navigation commands ("siguiente", "continuemos", "en la siguiente diapositiva",
+        //          "siguiente imagen", "volvamos a la imagen", "diapositiva anterior")
+        {
+            let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+            let mut eng = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+            let nav_try = eng.ingest_transcript(trimmed, 0.98, timestamp_ms);
+            if matches!(
+                nav_try.reason,
+                kf_domain::DecisionReason::SceneAdvanced
+                    | kf_domain::DecisionReason::ManualOverride
+                    | kf_domain::DecisionReason::PassageProjected
+            ) {
+                sync_highlights_and_broadcast(
+                    &bible,
+                    &eng,
+                    &nav_try,
+                    &self.highlighted_words,
+                    &self.stage_server,
+                );
+                return Ok(nav_try.into());
+            }
+        }
+
         // Stage 1: Exact citation or high-precision Graph-RAG lexical retrieval (< 1 ms)
         {
             let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
@@ -773,39 +796,47 @@ impl KerygmaSession {
                 }
             }
 
-            let tokens = kf_bible::normalize::tokenize_spanish(trimmed);
+            let norm_q = kf_bible::normalize_spanish(trimmed);
+            let effective_query = kf_engine::extract_intent_clause(&norm_q).unwrap_or(&norm_q);
+            let tokens = kf_bible::normalize::tokenize_spanish(effective_query);
             let scope = eng.sermon_scope();
             let top_in_sermon = if !scope.is_empty() {
                 bible.retrieve_top_candidates_in_scope(&tokens, Some(scope), 3)
             } else {
                 Vec::new()
             };
-            if let Some(&(vid, hits, _score)) = top_in_sermon.first() {
-                if hits >= 2 {
-                    let tr = eng.project_passage_ids(vid, vid, timestamp_ms);
-                    sync_highlights_and_broadcast(
-                        &bible,
-                        &eng,
-                        &tr,
-                        &self.highlighted_words,
-                        &self.stage_server,
-                    );
-                    return Ok(tr.into());
-                }
-            }
             let top_global = bible.retrieve_top_candidates_in_scope(&tokens, None, 3);
-            if let Some(&(vid, hits, score)) = top_global.first() {
-                if hits >= 3 || (hits >= 2 && score >= 10.5) {
-                    let tr = eng.project_passage_ids(vid, vid, timestamp_ms);
-                    sync_highlights_and_broadcast(
-                        &bible,
-                        &eng,
-                        &tr,
-                        &self.highlighted_words,
-                        &self.stage_server,
-                    );
-                    return Ok(tr.into());
+
+            // Pick sermon CSR match first if strong; let global win if it has strictly more matched terms
+            let chosen = match (top_in_sermon.first(), top_global.first()) {
+                (Some(&(s_vid, s_hits, _)), Some(&(g_vid, g_hits, g_score))) => {
+                    if g_hits > s_hits && (g_hits >= 3 || (g_hits >= 2 && g_score >= 10.5)) {
+                        Some(g_vid)
+                    } else if s_hits >= 2 {
+                        Some(s_vid)
+                    } else {
+                        None
+                    }
                 }
+                (Some(&(s_vid, s_hits, _)), None) if s_hits >= 2 => Some(s_vid),
+                (None, Some(&(g_vid, g_hits, g_score)))
+                    if g_hits >= 3 || (g_hits >= 2 && g_score >= 10.5) =>
+                {
+                    Some(g_vid)
+                }
+                _ => None,
+            };
+
+            if let Some(vid) = chosen {
+                let tr = eng.project_passage_ids(vid, vid, timestamp_ms);
+                sync_highlights_and_broadcast(
+                    &bible,
+                    &eng,
+                    &tr,
+                    &self.highlighted_words,
+                    &self.stage_server,
+                );
+                return Ok(tr.into());
             }
         }
 

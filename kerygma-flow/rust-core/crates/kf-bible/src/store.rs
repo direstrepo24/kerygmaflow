@@ -549,7 +549,26 @@ impl BibleStore {
         }
 
         // Tier 2: Filter verses inside the loaded document/presentation subgraph first
+        // Always reserve slots for Tier 3 (global RVR1960 search by words/themes) so searching
+        // outside the PPTX ALWAYS shows sermon matches on top and full-Bible matches below.
         if !sermon_scope.is_empty() && results.len() < limit {
+            const SEARCH_STOP: &[&str] = &[
+                "el", "la", "los", "las", "un", "una", "unos", "unas", "de", "del", "al", "en",
+                "con", "por", "para", "que", "es", "son", "se", "su", "sus", "mi", "tu", "lo",
+                "le", "les", "me", "te", "nos", "no", "si", "ni", "o", "u", "y", "a", "e", "como",
+                "pero", "mas", "este", "esta", "eso", "esa",
+            ];
+            let sig_tokens: Vec<&str> = q_tokens
+                .iter()
+                .copied()
+                .filter(|t| t.len() >= 3 && !SEARCH_STOP.contains(t))
+                .collect();
+            let active_tokens: &[&str] = if sig_tokens.is_empty() {
+                &q_tokens
+            } else {
+                &sig_tokens
+            };
+
             let mut scored_scope: Vec<(u32, usize)> = Vec::new();
             for &vid in sermon_scope {
                 if used_ranges.contains(&(vid, vid)) {
@@ -558,7 +577,7 @@ impl BibleStore {
                 let Some(v) = self.verse(vid) else {
                     continue;
                 };
-                if q_tokens.is_empty() {
+                if active_tokens.is_empty() {
                     scored_scope.push((vid, 1));
                     continue;
                 }
@@ -572,9 +591,10 @@ impl BibleStore {
                     v.verse.to_native(),
                     v.text.as_str()
                 ));
+                let hay_words: Vec<&str> = haystack.split_whitespace().collect();
                 let mut hits = 0usize;
-                for qt in &q_tokens {
-                    if haystack.contains(qt) {
+                for qt in active_tokens {
+                    if hay_words.iter().any(|w| *w == *qt || w.starts_with(qt)) {
                         hits += 1;
                     }
                 }
@@ -583,7 +603,15 @@ impl BibleStore {
                 }
             }
             scored_scope.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            for (vid, _) in scored_scope.into_iter().take(limit.saturating_sub(results.len())) {
+            let remaining = limit.saturating_sub(results.len());
+            // When user typed a query, cap sermon matches to at most half the list (min 3) so
+            // global RVR1960 results by words/themes ALWAYS appear below the presentation matches.
+            let sermon_cap = if active_tokens.is_empty() {
+                remaining
+            } else {
+                remaining.min((limit / 2).max(3))
+            };
+            for (vid, _) in scored_scope.into_iter().take(sermon_cap) {
                 if let Some(sug) = make_suggestion(vid, vid, true) {
                     used_ranges.insert((vid, vid));
                     results.push(sug);
@@ -591,14 +619,18 @@ impl BibleStore {
             }
         }
 
-        // Tier 3: Ranked similarity search across the entire RVR1960 Bible when not in presentation
+        // Tier 3: Ranked similarity & theme search across the entire RVR1960 Bible
         if !q_tokens.is_empty() && results.len() < limit {
             let owned_tokens: Vec<String> = q_tokens.iter().map(|s| s.to_string()).collect();
-            if let Some((best_vid, _)) = self.find_best_lexical_match_in_scope(&owned_tokens, None)
-            {
-                if !used_ranges.contains(&(best_vid, best_vid)) {
-                    if let Some(sug) = make_suggestion(best_vid, best_vid, sermon_scope.contains(&best_vid)) {
-                        used_ranges.insert((best_vid, best_vid));
+            for (cand_vid, _, _) in self.retrieve_top_candidates_in_scope(&owned_tokens, None, 4) {
+                if results.len() >= limit {
+                    break;
+                }
+                if !used_ranges.contains(&(cand_vid, cand_vid)) {
+                    if let Some(sug) =
+                        make_suggestion(cand_vid, cand_vid, sermon_scope.contains(&cand_vid))
+                    {
+                        used_ranges.insert((cand_vid, cand_vid));
                         results.push(sug);
                     }
                 }
