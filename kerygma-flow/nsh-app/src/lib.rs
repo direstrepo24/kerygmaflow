@@ -108,7 +108,22 @@ fn resolve_default_kfb_path() -> PathBuf {
             }
         }
     }
-    home_dir().join(".kerygmaflow/bibles/RVR1960.kfb")
+    home_dir().join(".kerygmaflow").join("bibles").join("RVR1960.kfb")
+}
+
+/// Resolves Whisper STT model (`ggml-base.bin`) in portable order:
+/// 1. Next to the executable (`./models/ggml-base.bin`) — bundled by the Windows/macOS installer!
+/// 2. User data directory (`~/.kerygmaflow/models/ggml-base.bin`).
+fn resolve_default_whisper_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let portable = dir.join("models").join("ggml-base.bin");
+            if portable.exists() {
+                return portable;
+            }
+        }
+    }
+    home_dir().join(".kerygmaflow").join("models").join("ggml-base.bin")
 }
 
 fn color_from_rgb(c: u32) -> Hsla {
@@ -478,8 +493,7 @@ pub fn App() -> impl IntoElement {
                 status_line.set("🎙 Micrófono detenido".to_owned());
                 return;
             }
-            let model = home_dir()
-                .join(".kerygmaflow/models/ggml-base.bin")
+            let model = resolve_default_whisper_path()
                 .to_string_lossy()
                 .into_owned();
             match sess.start_listening(model) {

@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-windows:
-    name: Windows x64 (.exe)
+    name: Windows x64 (Installer + Portable ZIP)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,31 +21,43 @@ jobs:
         with:
           workspaces: kerygma-flow/nsh-app -> target
 
-      - name: Build KerygmaFlow.exe (Release, native Win32/Direct2D, 0% JVM)
+      - name: Build KerygmaFlow.exe and kf-bible-compile (Release)
         shell: pwsh
         run: |
           cargo +nightly build --release --manifest-path kerygma-flow/nsh-app/Cargo.toml
+          cargo +nightly build --release --manifest-path kerygma-flow/rust-core/Cargo.toml --bin kf-bible-compile
 
-      - name: Package portable Windows ZIP
+      - name: Build authentic RVR1960.kfb & download Whisper ggml-base.bin
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/KerygmaFlow-Windows/bibles | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/KerygmaFlow-Windows/bibles, dist/KerygmaFlow-Windows/models | Out-Null
           Copy-Item kerygma-flow/nsh-app/target/release/nsh-app-kerygmaflow.exe dist/KerygmaFlow-Windows/KerygmaFlow.exe
-          @"
-          KerygmaFlow (Windows x64 - Nativo, 0% JVM)
-          ==========================================
-          1. Copia tu archivo RVR1960.kfb dentro de la carpeta 'bibles\' junto a KerygmaFlow.exe
-             (o en %USERPROFILE%\.kerygmaflow\bibles\RVR1960.kfb).
-          2. Haz doble clic en KerygmaFlow.exe.
-          3. Conecta un proyector HDMI/USB-C o abre 'Stage QR' para proyectar por Wi-Fi a cualquier tablet/TV.
-          "@ | Set-Content -Path dist/KerygmaFlow-Windows/LEEME.txt -Encoding UTF8
-          Compress-Archive -Path dist/KerygmaFlow-Windows/* -DestinationPath dist/KerygmaFlow-Windows-x64.zip -Force
 
-      - name: Upload Windows Portable Artifact
+          # Assemble authentic 66-book RVR1960 JSON and compile to zero-copy RVR1960.kfb
+          python kerygma-flow/installer/windows/fetch_rvr1960.py rvr1960_full.json
+          kerygma-flow/rust-core/target/release/kf-bible-compile.exe rvr1960_full.json dist/KerygmaFlow-Windows/bibles/RVR1960.kfb RVR1960
+
+          # Download Whisper base multilingual model (141 MB) for offline Spanish voice commands
+          curl.exe -fL -o dist/KerygmaFlow-Windows/models/ggml-base.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
+
+          @"
+          KerygmaFlow v1.0.0 (Windows x64 - Todo Incluido, 0% JVM)
+          ========================================================
+          - Incluye Biblia RVR1960 completa (31,103 versículos) en bibles\RVR1960.kfb
+          - Incluye modelo de voz offline Whisper en models\ggml-base.bin
+          - Conecta un proyector HDMI/USB-C o abre 'Stage QR' para proyectar por Wi-Fi.
+          "@ | Set-Content -Path dist/KerygmaFlow-Windows/LEEME.txt -Encoding UTF8
+
+      - name: Build KerygmaFlow-Setup.exe (Inno Setup Installer)
+        shell: pwsh
+        run: |
+          iscc kerygma-flow/installer/windows/KerygmaFlow.iss
+
+      - name: Upload Windows Installer (KerygmaFlow-Setup.exe)
         uses: actions/upload-artifact@v4
         with:
-          name: KerygmaFlow-Windows-x64
-          path: dist/KerygmaFlow-Windows-x64.zip
+          name: KerygmaFlow-Windows-Installer
+          path: dist/KerygmaFlow-Setup.exe
 
   build-macos:
     name: macOS Apple Silicon (arm64)
@@ -64,7 +76,7 @@ jobs:
       - name: Build KerygmaFlow macOS arm64 (Release, native AppKit, 0% JVM)
         run: |
           cargo +nightly build --release --manifest-path kerygma-flow/nsh-app/Cargo.toml
-          mkdir -p dist/KerygmaFlow-macOS/bibles
+          mkdir -p dist/KerygmaFlow-macOS/bibles dist/KerygmaFlow-macOS/models
           cp kerygma-flow/nsh-app/target/release/nsh-app-kerygmaflow dist/KerygmaFlow-macOS/KerygmaFlow
           cd dist && zip -r KerygmaFlow-macOS-arm64.zip KerygmaFlow-macOS
 
