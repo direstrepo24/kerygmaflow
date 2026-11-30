@@ -11,4 +11,7 @@ whisper = ["dep:whisper-rs"]
 rtrb = "0.3"
 cpal = "0.15"
 thiserror.workspace = true
+whisper-rs = { version = "0.13", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.13", optional = true, features = ["metal"] }
