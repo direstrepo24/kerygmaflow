@@ -8,6 +8,8 @@
 //! - Live Font Size control (`A-` / `A+`) in the bottom-left corner, synced to Stage & WebSocket `/stage`
 //! - Dual native windows (`Assistant` + `Stage 16:9`) + automatic HDMI projector + Tablet mode + WebSocket `/stage`.
 
+mod lexicon;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -17,6 +19,7 @@ use kf_ffi::{
     FfiSceneSummary, FfiStageDelta, FfiStageServerInfo, FfiTemplateId, FfiThemeConfig, FfiVerse,
     FfiVerseSuggestion, KerygmaSession, default_theme_for_template,
 };
+use lexicon::{OriginalWordEntry, logosklogos_url, lookup_original_word};
 use nsh_core::desktop::WindowMode;
 use nsh_core::element::desktop::{displays, window as app_window};
 use nsh_core::element::{ImageSrc, input};
@@ -174,8 +177,17 @@ fn native(registry: &mut Registry) {
 
 /// Shared 16:9 Stage Surface rendered both inside the Assistant live preview
 /// and inside the dedicated native `Stage` window (or Tablet emulation window).
+#[derive(Clone, Debug, PartialEq)]
+struct SelectedOriginalStudy {
+    word: String,
+    entry: Option<OriginalWordEntry>,
+    logos_url: String,
+}
+
 fn render_stage_surface(
     projected: Signal<Option<ProjectedPassage>>,
+    selected_study: Signal<Option<SelectedOriginalStudy>>,
+    project_original: Signal<bool>,
     scenes: Signal<Vec<FfiSceneSummary>>,
     active_scene_idx: Signal<u32>,
     template: Signal<FfiTemplateId>,
@@ -226,7 +238,7 @@ fn render_stage_surface(
                     .map(|v| v.text.as_str())
                     .collect::<Vec<_>>()
                     .join(" ");
-                return view()
+                let mut col = view()
                     .flex_1()
                     .flex_col()
                     .items_center()
@@ -242,8 +254,38 @@ fn render_stage_surface(
                         text(format!("— {} ({})", p.reference, p.translation))
                             .text_size(px(ref_text_size * scale))
                             .text_color(color_from_rgb(accent)),
-                    )
-                    .into_element();
+                    );
+
+                if project_original.get() {
+                    if let Some(study) = selected_study.get() {
+                        if let Some(ref e) = study.entry {
+                            col = col.child(
+                                view()
+                                    .flex_col()
+                                    .items_center()
+                                    .px(px(if is_preview { 12.0 } else { 28.0 }))
+                                    .py(px(if is_preview { 6.0 } else { 14.0 }))
+                                    .rounded(px(10.0))
+                                    .bg(color_from_rgb(0x1E293B))
+                                    .gap(px(4.0))
+                                    .child(
+                                        text(format!(
+                                            "{} · {} ({}) [{}]",
+                                            e.language, e.original, e.transliteration, e.strong
+                                        ))
+                                        .text_size(px(if is_preview { 12.0 } else { 26.0 } * scale))
+                                        .text_color(color_from_rgb(accent)),
+                                    )
+                                    .child(
+                                        text(e.meaning)
+                                            .text_size(px(if is_preview { 10.0 } else { 18.0 } * scale))
+                                            .text_color(color_from_rgb(0xE2E8F0)),
+                                    ),
+                            );
+                        }
+                    }
+                }
+                return col.into_element();
             }
 
             // Priority 2: Active Scene (ImageAsset slide from PPTX/PDF or Text slide)
@@ -331,6 +373,8 @@ pub fn App() -> impl IntoElement {
     let scenes = signal(initial_scenes);
     let active_scene_idx = signal(0_u32);
     let projected = signal(Option::<ProjectedPassage>::None);
+    let selected_study = signal(Option::<SelectedOriginalStudy>::None);
+    let project_original = signal(false);
     let img_cache: RgbaSlideCache = Arc::new(Mutex::new(HashMap::new()));
     let template = signal(initial_theme.template_id);
     let font_scale = signal(initial_theme.font_scale.clamp(0.6, 2.0));
@@ -640,6 +684,8 @@ pub fn App() -> impl IntoElement {
                 .content(move || {
                     render_stage_surface(
                         projected,
+                        selected_study,
+                        project_original,
                         scenes,
                         active_scene_idx,
                         template,
@@ -1201,6 +1247,8 @@ pub fn App() -> impl IntoElement {
                                     .overflow_hidden()
                                     .child(render_stage_surface(
                                         projected,
+                                        selected_study,
+                                        project_original,
                                         scenes,
                                         active_scene_idx,
                                         template,
@@ -1210,6 +1258,163 @@ pub fn App() -> impl IntoElement {
                                         true,
                                     )),
                             )
+                            // Clickable Word Study Bar (Original Greek / Hebrew + LogosKLogos interlinear)
+                            .child(dynamic(move || {
+                                let Some(p) = projected.get() else {
+                                    return view().into_element();
+                                };
+                                let Some(first_v) = p.verses.first() else {
+                                    return view().into_element();
+                                };
+                                let book_name = first_v.book_name.clone();
+                                let chapter = first_v.chapter;
+                                let verse = first_v.verse;
+                                let url_full = logosklogos_url(&book_name, chapter, verse);
+                                let url_btn = url_full.clone();
+
+                                let combined: String = p
+                                    .verses
+                                    .iter()
+                                    .map(|v| v.text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+
+                                let mut chips = view().flex_row().items_center().gap(px(5.0));
+                                for raw_w in combined.split_whitespace().take(36) {
+                                    let clean = raw_w
+                                        .trim_matches(|c: char| !c.is_alphabetic())
+                                        .to_owned();
+                                    if clean.chars().count() < 3 {
+                                        continue;
+                                    }
+                                    let known = lookup_original_word(&clean, &book_name).is_some();
+                                    let w_click = clean.clone();
+                                    let bk = book_name.clone();
+                                    let u_click = url_full.clone();
+                                    let is_sel = selected_study
+                                        .get()
+                                        .is_some_and(|s| s.word.eq_ignore_ascii_case(&clean));
+                                    chips = chips.child(
+                                        view()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(if is_sel {
+                                                color_from_rgb(0xF59E0B)
+                                            } else if known {
+                                                color_from_rgb(0x1E3A5F)
+                                            } else {
+                                                color_from_rgb(0x1F2937)
+                                            })
+                                            .on_press(move || {
+                                                let entry = lookup_original_word(&w_click, &bk);
+                                                selected_study.set(Some(SelectedOriginalStudy {
+                                                    word: w_click.clone(),
+                                                    entry,
+                                                    logos_url: u_click.clone(),
+                                                }));
+                                            })
+                                            .child(
+                                                text(clean)
+                                                    .text_size(px(11.0))
+                                                    .text_color(if is_sel {
+                                                        color_from_rgb(0x0B0E14)
+                                                    } else {
+                                                        color_from_rgb(0xE2E8F0)
+                                                    }),
+                                            ),
+                                    );
+                                }
+
+                                let mut box_col = view()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .p(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(color_from_rgb(0x161B22))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                text("🔍 Haz clic en una palabra para ver Griego/Hebreo original:")
+                                                    .text_size(px(11.0))
+                                                    .text_color(color_from_rgb(0x94A3B8)),
+                                            )
+                                            .child(action_pill("🌐 LogosKLogos", 0x0F766E, move || {
+                                                let _ = open_url(url_btn.clone());
+                                            })),
+                                    )
+                                    .child(scroll().horizontal().child(chips));
+
+                                if let Some(study) = selected_study.get() {
+                                    let u_open = study.logos_url.clone();
+                                    let detail_text = match &study.entry {
+                                        Some(e) => format!(
+                                            "{} «{}» → {} ({}) [{}] — {}",
+                                            e.language,
+                                            study.word,
+                                            e.original,
+                                            e.transliteration,
+                                            e.strong,
+                                            e.meaning
+                                        ),
+                                        None => format!(
+                                            "«{}» — abre el interlineal completo en LogosKLogos ({})",
+                                            study.word, study.logos_url
+                                        ),
+                                    };
+                                    let has_entry = study.entry.is_some();
+                                    let mut card = view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(color_from_rgb(0x1E293B))
+                                        .child(
+                                            text(detail_text)
+                                                .text_size(px(11.0))
+                                                .text_color(color_from_rgb(0xFDE68A)),
+                                        );
+                                    let mut btns = view().flex_row().gap(px(6.0));
+                                    if has_entry {
+                                        btns = btns.child(
+                                            view()
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .bg(if project_original.get() {
+                                                    color_from_rgb(0x166534)
+                                                } else {
+                                                    color_from_rgb(0x1D4ED8)
+                                                })
+                                                .on_press(move || {
+                                                    project_original.update(|v| *v = !*v)
+                                                })
+                                                .child(
+                                                    text(if project_original.get() {
+                                                        "📺 En Stage ●"
+                                                    } else {
+                                                        "📺 Proyectar"
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .text_color(color_from_rgb(0xFFFFFF)),
+                                                ),
+                                        );
+                                    }
+                                    btns = btns.child(action_pill("🌐 Interlineal", 0x0F766E, move || {
+                                        let _ = open_url(u_open.clone());
+                                    }));
+                                    card = card.child(btns);
+                                    box_col = box_col.child(card);
+                                }
+
+                                box_col.into_element()
+                            }))
                             // Template selector strip
                             .child(
                                 view()
