@@ -1279,51 +1279,68 @@ pub fn App() -> impl IntoElement {
                                     .collect::<Vec<_>>()
                                     .join(" ");
 
-                                let mut chips = view().flex_row().items_center().gap(px(5.0));
+                                let mut chips = view().flex_row().items_center().gap(px(6.0));
                                 for raw_w in combined.split_whitespace().take(36) {
                                     let clean = raw_w
                                         .trim_matches(|c: char| !c.is_alphabetic())
                                         .to_owned();
-                                    if clean.chars().count() < 3 {
+                                    if clean.chars().count() < 2 {
                                         continue;
                                     }
-                                    let known = lookup_original_word(&clean, &book_name).is_some();
+                                    let entry_opt = lookup_original_word(&clean, &book_name);
+                                    let known = entry_opt.is_some();
+                                    let orig_preview = entry_opt.as_ref().map(|e| e.original);
                                     let w_click = clean.clone();
                                     let bk = book_name.clone();
                                     let u_click = url_full.clone();
                                     let is_sel = selected_study
                                         .get()
                                         .is_some_and(|s| s.word.eq_ignore_ascii_case(&clean));
-                                    chips = chips.child(
-                                        view()
-                                            .px(px(7.0))
-                                            .py(px(3.0))
-                                            .rounded(px(5.0))
-                                            .bg(if is_sel {
-                                                color_from_rgb(0xF59E0B)
-                                            } else if known {
-                                                color_from_rgb(0x1E3A5F)
-                                            } else {
-                                                color_from_rgb(0x1F2937)
-                                            })
-                                            .on_press(move || {
-                                                let entry = lookup_original_word(&w_click, &bk);
-                                                selected_study.set(Some(SelectedOriginalStudy {
-                                                    word: w_click.clone(),
-                                                    entry,
-                                                    logos_url: u_click.clone(),
-                                                }));
-                                            })
-                                            .child(
-                                                text(clean)
-                                                    .text_size(px(11.0))
-                                                    .text_color(if is_sel {
-                                                        color_from_rgb(0x0B0E14)
-                                                    } else {
-                                                        color_from_rgb(0xE2E8F0)
-                                                    }),
-                                            ),
-                                    );
+
+                                    let mut chip = view()
+                                        .flex_col()
+                                        .items_center()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(if is_sel {
+                                            color_from_rgb(0xF59E0B)
+                                        } else if known {
+                                            color_from_rgb(0x1E3A5F)
+                                        } else {
+                                            color_from_rgb(0x1F2937)
+                                        })
+                                        .on_press(move || {
+                                            let entry = lookup_original_word(&w_click, &bk);
+                                            selected_study.set(Some(SelectedOriginalStudy {
+                                                word: w_click.clone(),
+                                                entry,
+                                                logos_url: u_click.clone(),
+                                            }));
+                                        })
+                                        .child(
+                                            text(clean)
+                                                .text_size(px(11.0))
+                                                .text_color(if is_sel {
+                                                    color_from_rgb(0x0B0E14)
+                                                } else {
+                                                    color_from_rgb(0xE2E8F0)
+                                                }),
+                                        );
+
+                                    if let Some(orig) = orig_preview {
+                                        chip = chip.child(
+                                            text(orig)
+                                                .text_size(px(12.0))
+                                                .text_color(if is_sel {
+                                                    color_from_rgb(0x0B0E14)
+                                                } else {
+                                                    color_from_rgb(0xFBBF24)
+                                                }),
+                                        );
+                                    }
+
+                                    chips = chips.child(chip);
                                 }
 
                                 let mut box_col = view()
@@ -1338,7 +1355,7 @@ pub fn App() -> impl IntoElement {
                                             .items_center()
                                             .justify_between()
                                             .child(
-                                                text("🔍 Haz clic en una palabra para ver Griego/Hebreo original:")
+                                                text("🔍 Interlineal (Griego / Hebreo) — haz clic en una palabra:")
                                                     .text_size(px(11.0))
                                                     .text_color(color_from_rgb(0x94A3B8)),
                                             )
@@ -1350,36 +1367,50 @@ pub fn App() -> impl IntoElement {
 
                                 if let Some(study) = selected_study.get() {
                                     let u_open = study.logos_url.clone();
-                                    let detail_text = match &study.entry {
-                                        Some(e) => format!(
-                                            "{} «{}» → {} ({}) [{}] — {}",
-                                            e.language,
-                                            study.word,
-                                            e.original,
-                                            e.transliteration,
-                                            e.strong,
-                                            e.meaning
-                                        ),
-                                        None => format!(
-                                            "«{}» — abre el interlineal completo en LogosKLogos ({})",
-                                            study.word, study.logos_url
-                                        ),
-                                    };
                                     let has_entry = study.entry.is_some();
+                                    let mut left_info = view().flex_1().flex_col().gap(px(2.0));
+                                    match &study.entry {
+                                        Some(e) => {
+                                            left_info = left_info
+                                                .child(
+                                                    text(format!(
+                                                        "{}  ·  {} ({})  [{}]",
+                                                        e.original,
+                                                        e.transliteration,
+                                                        e.language,
+                                                        e.strong
+                                                    ))
+                                                    .text_size(px(17.0))
+                                                    .text_color(color_from_rgb(0xFBBF24)),
+                                                )
+                                                .child(
+                                                    text(format!("«{}» — {}", study.word, e.meaning))
+                                                        .text_size(px(11.0))
+                                                        .text_color(color_from_rgb(0xE2E8F0)),
+                                                );
+                                        }
+                                        None => {
+                                            left_info = left_info.child(
+                                                text(format!(
+                                                    "«{}» — abre el interlineal completo en LogosKLogos",
+                                                    study.word
+                                                ))
+                                                .text_size(px(12.0))
+                                                .text_color(color_from_rgb(0xCBD5E1)),
+                                            );
+                                        }
+                                    }
+
                                     let mut card = view()
                                         .flex_row()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(8.0))
+                                        .gap(px(10.0))
                                         .px(px(10.0))
-                                        .py(px(6.0))
-                                        .rounded(px(6.0))
+                                        .py(px(7.0))
+                                        .rounded(px(7.0))
                                         .bg(color_from_rgb(0x1E293B))
-                                        .child(
-                                            text(detail_text)
-                                                .text_size(px(11.0))
-                                                .text_color(color_from_rgb(0xFDE68A)),
-                                        );
+                                        .child(left_info);
                                     let mut btns = view().flex_row().gap(px(6.0));
                                     if has_entry {
                                         btns = btns.child(
