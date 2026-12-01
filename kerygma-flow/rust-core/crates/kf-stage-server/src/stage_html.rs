@@ -156,6 +156,18 @@ function render(data) {
       <span class="accent-bar" style="background:${p.accent}"></span>
       <span>${data.passage_ref || ''} · ${data.translation || 'RVR1960'}</span>
     </div>`;
+    if (data.original_study && data.original_study.original) {
+      const os = data.original_study;
+      const osTitlePx = Math.max(15, Math.min(28, Math.round(fontPx * 0.48)));
+      const osSubPx = Math.max(12, Math.min(20, Math.round(fontPx * 0.34)));
+      const head = os.spanish && os.spanish !== os.original
+        ? `«${os.spanish}» &nbsp;→&nbsp; ${os.original} (${os.transliteration}) [${os.strong}]`
+        : `${os.language} · ${os.original} (${os.transliteration}) [${os.strong}]`;
+      html += `<div style="margin:clamp(14px,2.6vh,28px) auto 0; max-width:980px; background:#1E293B; border-radius:12px; padding:clamp(10px,1.8vh,18px) clamp(16px,2.4vw,28px); text-align:center; box-shadow:0 8px 24px rgba(0,0,0,0.35);">
+        <div style="font-size:${osTitlePx}px; font-weight:700; color:#F59E0B;">${head}</div>
+        <div style="margin-top:6px; font-size:${osSubPx}px; line-height:1.4; color:#E2E8F0;">${os.meaning || ''}</div>
+      </div>`;
+    }
     content.innerHTML = html;
   } else if (data.image_url) {
     stage.style.padding = '0';

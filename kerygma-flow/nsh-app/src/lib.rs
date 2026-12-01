@@ -457,6 +457,30 @@ pub fn App() -> impl IntoElement {
             });
         });
     }
+
+    // Sync Greek/Hebrew Strong's overlay to WebSocket `/stage` whenever toggled (iOS, macOS, Windows)
+    {
+        let sess_ws_strong = session.clone();
+        effect(move || {
+            let show = project_original.get();
+            let study = selected_study.get();
+            if show {
+                if let Some(s) = study {
+                    let e = &s.entry;
+                    let _ = sess_ws_strong.set_original_study(
+                        s.spanish,
+                        e.original.clone(),
+                        e.transliteration.clone(),
+                        e.strong.clone(),
+                        e.language.clone(),
+                        e.meaning.clone(),
+                    );
+                    return;
+                }
+            }
+            let _ = sess_ws_strong.clear_original_study();
+        });
+    }
     let template = signal(initial_theme.template_id);
     let font_scale = signal(initial_theme.font_scale.clamp(0.6, 2.0));
     let blackout = signal(false);

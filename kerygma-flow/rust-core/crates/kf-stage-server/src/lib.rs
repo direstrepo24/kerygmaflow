@@ -36,6 +36,16 @@ pub struct StageVerseDto {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageOriginalStudyDto {
+    pub spanish: String,
+    pub original: String,
+    pub transliteration: String,
+    pub strong: String,
+    pub language: String,
+    pub meaning: String,
+}
+
 /// Complete lightweight stage state pushed over WebSocket to `/stage` browsers (< 15ms LAN).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StageBroadcastPayload {
@@ -47,6 +57,8 @@ pub struct StageBroadcastPayload {
     pub verses: Vec<StageVerseDto>,
     pub highlighted_words: Vec<u16>,
     pub theme: ThemeConfig,
+    #[serde(default)]
+    pub original_study: Option<StageOriginalStudyDto>,
 }
 
 #[derive(Debug, Clone)]
@@ -468,6 +480,7 @@ mod tests {
             verses: vec![],
             highlighted_words: vec![],
             theme: ThemeConfig::for_template(TemplateId::CinematicStory),
+            original_study: None,
         };
 
         let server = StageServerHandle::start(0, initial.clone()).unwrap();

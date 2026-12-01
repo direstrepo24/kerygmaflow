@@ -14,7 +14,7 @@ use kf_importer::import_document_with_assets;
 use kf_llm_router::{GemmaRouterHandle, GraphRagContext, RouterAction};
 use kf_stage_server::{
     RemoteController, RemoteSceneDto, RemoteSuggestionDto, StageBroadcastPayload,
-    StageServerHandle, StageVerseDto,
+    StageOriginalStudyDto, StageServerHandle, StageVerseDto,
 };
 use kf_storage::KerygmaStorage;
 use thiserror::Error;
@@ -62,6 +62,7 @@ pub struct KerygmaSession {
     stage_server: Arc<Mutex<Option<StageServerHandle>>>,
     llm_router: Arc<Mutex<Option<GemmaRouterHandle>>>,
     highlighted_words: Arc<Mutex<Vec<u16>>>,
+    original_study: Arc<Mutex<Option<StageOriginalStudyDto>>>,
     live_mic: Mutex<Option<LiveMicHandle>>,
     external_audio: Mutex<Option<ExternalAudioPipeline>>,
     live_queue: Arc<Mutex<LiveQueue>>,
@@ -117,6 +118,7 @@ impl KerygmaSession {
             stage_server: Arc::new(Mutex::new(None)),
             llm_router: Arc::new(Mutex::new(None)),
             highlighted_words: Arc::new(Mutex::new(Vec::new())),
+            original_study: Arc::new(Mutex::new(None)),
             live_mic: Mutex::new(None),
             external_audio: Mutex::new(None),
             live_queue: Arc::new(Mutex::new(LiveQueue::default())),
@@ -561,6 +563,9 @@ impl KerygmaSession {
     }
 
     pub fn clear_overlay(&self, timestamp_ms: u64) -> Result<FfiDecisionTrace, FfiError> {
+        if let Ok(mut os) = self.original_study.lock() {
+            *os = None;
+        }
         let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
         let mut engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
         let trace = engine.clear_overlay(timestamp_ms);
@@ -572,6 +577,64 @@ impl KerygmaSession {
             &self.stage_server,
         );
         Ok(trace.into())
+    }
+
+    /// Broadcasts (or clears) the selected Greek/Hebrew Strong's word card to WebSocket `/stage`.
+    pub fn set_original_study(
+        &self,
+        spanish: String,
+        original: String,
+        transliteration: String,
+        strong: String,
+        language: String,
+        meaning: String,
+    ) -> Result<(), FfiError> {
+        let dto = StageOriginalStudyDto {
+            spanish,
+            original,
+            transliteration,
+            strong,
+            language,
+            meaning,
+        };
+        if let Ok(mut os) = self.original_study.lock() {
+            *os = Some(dto.clone());
+        }
+        let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+        let eng = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let hl = self
+            .highlighted_words
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if let Ok(guard) = self.stage_server.lock() {
+            if let Some(srv) = guard.as_ref() {
+                let mut payload = build_stage_payload(&bible, &eng, &hl);
+                payload.original_study = Some(dto);
+                srv.publish(&payload);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn clear_original_study(&self) -> Result<(), FfiError> {
+        if let Ok(mut os) = self.original_study.lock() {
+            *os = None;
+        }
+        let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+        let eng = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let hl = self
+            .highlighted_words
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if let Ok(guard) = self.stage_server.lock() {
+            if let Some(srv) = guard.as_ref() {
+                let payload = build_stage_payload(&bible, &eng, &hl);
+                srv.publish(&payload);
+            }
+        }
+        Ok(())
     }
 
     /// Directly projects a verse/range from a manual console query ("Juan 3:16", "Salmos 23:1-4", or text).
@@ -1342,6 +1405,7 @@ fn build_stage_payload(
         verses,
         highlighted_words: highlighted_words.to_vec(),
         theme: engine.theme(),
+        original_study: None,
     }
 }
 
