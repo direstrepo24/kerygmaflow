@@ -19,7 +19,10 @@ use kf_ffi::{
     FfiSceneSummary, FfiStageDelta, FfiStageServerInfo, FfiTemplateId, FfiThemeConfig, FfiVerse,
     FfiVerseSuggestion, KerygmaSession, default_theme_for_template,
 };
-use lexicon::{OriginalWordEntry, logosklogos_url, lookup_original_word};
+use lexicon::{
+    InterlinearToken, OriginalWordEntry, fetch_interlinear_verse, logosklogos_url,
+    lookup_strong_definition,
+};
 use nsh_core::desktop::WindowMode;
 use nsh_core::element::desktop::{displays, window as app_window};
 use nsh_core::element::{ImageSrc, input};
@@ -179,9 +182,8 @@ fn native(registry: &mut Registry) {
 /// and inside the dedicated native `Stage` window (or Tablet emulation window).
 #[derive(Clone, Debug, PartialEq)]
 struct SelectedOriginalStudy {
-    word: String,
-    entry: Option<OriginalWordEntry>,
-    logos_url: String,
+    entry: OriginalWordEntry,
+    morph: Option<String>,
 }
 
 fn render_stage_surface(
@@ -258,31 +260,30 @@ fn render_stage_surface(
 
                 if project_original.get() {
                     if let Some(study) = selected_study.get() {
-                        if let Some(ref e) = study.entry {
-                            col = col.child(
-                                view()
-                                    .flex_col()
-                                    .items_center()
-                                    .px(px(if is_preview { 12.0 } else { 28.0 }))
-                                    .py(px(if is_preview { 6.0 } else { 14.0 }))
-                                    .rounded(px(10.0))
-                                    .bg(color_from_rgb(0x1E293B))
-                                    .gap(px(4.0))
-                                    .child(
-                                        text(format!(
-                                            "{} · {} ({}) [{}]",
-                                            e.language, e.original, e.transliteration, e.strong
-                                        ))
-                                        .text_size(px(if is_preview { 12.0 } else { 26.0 } * scale))
-                                        .text_color(color_from_rgb(accent)),
-                                    )
-                                    .child(
-                                        text(e.meaning)
-                                            .text_size(px(if is_preview { 10.0 } else { 18.0 } * scale))
-                                            .text_color(color_from_rgb(0xE2E8F0)),
-                                    ),
-                            );
-                        }
+                        let e = &study.entry;
+                        col = col.child(
+                            view()
+                                .flex_col()
+                                .items_center()
+                                .px(px(if is_preview { 12.0 } else { 28.0 }))
+                                .py(px(if is_preview { 6.0 } else { 14.0 }))
+                                .rounded(px(10.0))
+                                .bg(color_from_rgb(0x1E293B))
+                                .gap(px(4.0))
+                                .child(
+                                    text(format!(
+                                        "{} · {} ({}) [{}]",
+                                        e.language, e.original, e.transliteration, e.strong
+                                    ))
+                                    .text_size(px(if is_preview { 12.0 } else { 26.0 } * scale))
+                                    .text_color(color_from_rgb(accent)),
+                                )
+                                .child(
+                                    text(e.meaning.clone())
+                                        .text_size(px(if is_preview { 10.0 } else { 18.0 } * scale))
+                                        .text_color(color_from_rgb(0xE2E8F0)),
+                                ),
+                        );
                     }
                 }
                 return col.into_element();
@@ -373,9 +374,45 @@ pub fn App() -> impl IntoElement {
     let scenes = signal(initial_scenes);
     let active_scene_idx = signal(0_u32);
     let projected = signal(Option::<ProjectedPassage>::None);
+    let interlinear_tokens = signal(Vec::<InterlinearToken>::new());
+    let interlinear_loading = signal(false);
     let selected_study = signal(Option::<SelectedOriginalStudy>::None);
     let project_original = signal(false);
+    let interlinear_cache_dir = home_dir().join(".kerygmaflow").join("interlinear");
     let img_cache: RgbaSlideCache = Arc::new(Mutex::new(HashMap::new()));
+
+    // Automatically load full-verse Greek (SBLGNT) or Hebrew (WLCa) interlinear with Strong's
+    // whenever the projected verse changes (permanently cached on disk for offline reuse).
+    {
+        let cache_dir = interlinear_cache_dir.clone();
+        effect(move || {
+            let cur = projected.get();
+            selected_study.set(None);
+            project_original.set(false);
+            let Some(p) = cur else {
+                interlinear_tokens.set(Vec::new());
+                interlinear_loading.set(false);
+                return;
+            };
+            let Some(first_v) = p.verses.first() else {
+                interlinear_tokens.set(Vec::new());
+                return;
+            };
+            let book = first_v.book_name.clone();
+            let ch = first_v.chapter;
+            let vs = first_v.verse;
+            let dir = cache_dir.clone();
+            interlinear_loading.set(true);
+            interlinear_tokens.set(Vec::new());
+            spawn(async move {
+                let toks = blocking(move || fetch_interlinear_verse(&dir, &book, ch, vs))
+                    .await
+                    .unwrap_or_default();
+                interlinear_tokens.set(toks);
+                interlinear_loading.set(false);
+            });
+        });
+    }
     let template = signal(initial_theme.template_id);
     let font_scale = signal(initial_theme.font_scale.clamp(0.6, 2.0));
     let blackout = signal(false);
@@ -662,6 +699,7 @@ pub fn App() -> impl IntoElement {
         let sync_theme_tpl = sync_theme.clone();
         let sync_theme_minus = sync_theme.clone();
         let sync_theme_plus = sync_theme.clone();
+        let interlinear_cache_dyn = interlinear_cache_dir.clone();
 
         // Automatically target external display (HDMI/USB-C projector) if one is connected
         let stage_window = {
@@ -1258,7 +1296,7 @@ pub fn App() -> impl IntoElement {
                                         true,
                                     )),
                             )
-                            // Clickable Word Study Bar (Original Greek / Hebrew + LogosKLogos interlinear)
+                            // Full-verse Interlinear Bar (ALL original Greek/Hebrew words + Strong's, 1 link only)
                             .child(dynamic(move || {
                                 let Some(p) = projected.get() else {
                                     return view().into_element();
@@ -1269,79 +1307,96 @@ pub fn App() -> impl IntoElement {
                                 let book_name = first_v.book_name.clone();
                                 let chapter = first_v.chapter;
                                 let verse = first_v.verse;
-                                let url_full = logosklogos_url(&book_name, chapter, verse);
-                                let url_btn = url_full.clone();
-
-                                let combined: String = p
-                                    .verses
-                                    .iter()
-                                    .map(|v| v.text.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
+                                let url_btn = logosklogos_url(&book_name, chapter, verse);
+                                let toks = interlinear_tokens.get();
+                                let loading = interlinear_loading.get();
+                                let cache_dir_click = interlinear_cache_dyn.clone();
 
                                 let mut chips = view().flex_row().items_center().gap(px(6.0));
-                                for raw_w in combined.split_whitespace().take(36) {
-                                    let clean = raw_w
-                                        .trim_matches(|c: char| !c.is_alphabetic())
-                                        .to_owned();
-                                    if clean.chars().count() < 2 {
-                                        continue;
-                                    }
-                                    let entry_opt = lookup_original_word(&clean, &book_name);
-                                    let known = entry_opt.is_some();
-                                    let orig_preview = entry_opt.as_ref().map(|e| e.original);
-                                    let w_click = clean.clone();
-                                    let bk = book_name.clone();
-                                    let u_click = url_full.clone();
-                                    let is_sel = selected_study
-                                        .get()
-                                        .is_some_and(|s| s.word.eq_ignore_ascii_case(&clean));
+                                if loading {
+                                    chips = chips.child(
+                                        text("Cargando texto original Griego/Hebreo...")
+                                            .text_size(px(11.0))
+                                            .text_color(color_from_rgb(0x94A3B8)),
+                                    );
+                                } else if toks.is_empty() {
+                                    chips = chips.child(
+                                        text("Sin conexión para descargar este capítulo (usa LogosKLogos o conéctate una vez para cachearlo offline).")
+                                            .text_size(px(11.0))
+                                            .text_color(color_from_rgb(0x94A3B8)),
+                                    );
+                                } else {
+                                    for tok in &toks {
+                                        let is_sel = selected_study.get().is_some_and(|s| {
+                                            s.entry.strong == tok.strong
+                                                && s.entry.original == tok.original
+                                        });
+                                        let dir = cache_dir_click.clone();
+                                        let strong_code = tok.strong.clone();
+                                        let orig_word = tok.original.clone();
+                                        let lang = tok.language.to_owned();
+                                        let morph = tok.morph.clone();
 
-                                    let mut chip = view()
-                                        .flex_col()
-                                        .items_center()
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .bg(if is_sel {
-                                            color_from_rgb(0xF59E0B)
-                                        } else if known {
-                                            color_from_rgb(0x1E3A5F)
-                                        } else {
-                                            color_from_rgb(0x1F2937)
-                                        })
-                                        .on_press(move || {
-                                            let entry = lookup_original_word(&w_click, &bk);
-                                            selected_study.set(Some(SelectedOriginalStudy {
-                                                word: w_click.clone(),
-                                                entry,
-                                                logos_url: u_click.clone(),
-                                            }));
-                                        })
-                                        .child(
-                                            text(clean)
-                                                .text_size(px(11.0))
-                                                .text_color(if is_sel {
-                                                    color_from_rgb(0x0B0E14)
+                                        chips = chips.child(
+                                            view()
+                                                .flex_col()
+                                                .items_center()
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .bg(if is_sel {
+                                                    color_from_rgb(0xF59E0B)
                                                 } else {
-                                                    color_from_rgb(0xE2E8F0)
-                                                }),
-                                        );
-
-                                    if let Some(orig) = orig_preview {
-                                        chip = chip.child(
-                                            text(orig)
-                                                .text_size(px(12.0))
-                                                .text_color(if is_sel {
-                                                    color_from_rgb(0x0B0E14)
-                                                } else {
-                                                    color_from_rgb(0xFBBF24)
-                                                }),
+                                                    color_from_rgb(0x1E3A5F)
+                                                })
+                                                .on_press(move || {
+                                                    let d = dir.clone();
+                                                    let sc = strong_code.clone();
+                                                    let ow = orig_word.clone();
+                                                    let lg = lang.clone();
+                                                    let mp = morph.clone();
+                                                    spawn(async move {
+                                                        let entry = blocking(move || {
+                                                            lookup_strong_definition(&d, &sc, &ow, &lg)
+                                                        })
+                                                        .await;
+                                                        if let Ok(e) = entry {
+                                                            selected_study.set(Some(
+                                                                SelectedOriginalStudy {
+                                                                    entry: e,
+                                                                    morph: mp,
+                                                                },
+                                                            ));
+                                                        }
+                                                    });
+                                                })
+                                                .child(
+                                                    text(tok.original.clone())
+                                                        .text_size(px(14.0))
+                                                        .text_color(if is_sel {
+                                                            color_from_rgb(0x0B0E14)
+                                                        } else {
+                                                            color_from_rgb(0xFBBF24)
+                                                        }),
+                                                )
+                                                .child(
+                                                    text(tok.strong.clone())
+                                                        .text_size(px(10.0))
+                                                        .text_color(if is_sel {
+                                                            color_from_rgb(0x0B0E14)
+                                                        } else {
+                                                            color_from_rgb(0xCBD5E1)
+                                                        }),
+                                                ),
                                         );
                                     }
-
-                                    chips = chips.child(chip);
                                 }
+
+                                let header_label = if toks.first().map(|t| t.language) == Some("Hebreo") {
+                                    "🔍 Hebreo Original + Strong (clic en cualquier palabra para ver y proyectar):"
+                                } else {
+                                    "🔍 Griego Original + Strong (clic en cualquier palabra para ver y proyectar):"
+                                };
 
                                 let mut box_col = view()
                                     .flex_col()
@@ -1355,7 +1410,7 @@ pub fn App() -> impl IntoElement {
                                             .items_center()
                                             .justify_between()
                                             .child(
-                                                text("🔍 Interlineal (Griego / Hebreo) — haz clic en una palabra:")
+                                                text(header_label)
                                                     .text_size(px(11.0))
                                                     .text_color(color_from_rgb(0x94A3B8)),
                                             )
@@ -1366,42 +1421,35 @@ pub fn App() -> impl IntoElement {
                                     .child(scroll().horizontal().child(chips));
 
                                 if let Some(study) = selected_study.get() {
-                                    let u_open = study.logos_url.clone();
-                                    let has_entry = study.entry.is_some();
-                                    let mut left_info = view().flex_1().flex_col().gap(px(2.0));
-                                    match &study.entry {
-                                        Some(e) => {
-                                            left_info = left_info
-                                                .child(
-                                                    text(format!(
-                                                        "{}  ·  {} ({})  [{}]",
-                                                        e.original,
-                                                        e.transliteration,
-                                                        e.language,
-                                                        e.strong
-                                                    ))
-                                                    .text_size(px(17.0))
-                                                    .text_color(color_from_rgb(0xFBBF24)),
-                                                )
-                                                .child(
-                                                    text(format!("«{}» — {}", study.word, e.meaning))
-                                                        .text_size(px(11.0))
-                                                        .text_color(color_from_rgb(0xE2E8F0)),
-                                                );
-                                        }
-                                        None => {
-                                            left_info = left_info.child(
-                                                text(format!(
-                                                    "«{}» — abre el interlineal completo en LogosKLogos",
-                                                    study.word
-                                                ))
-                                                .text_size(px(12.0))
-                                                .text_color(color_from_rgb(0xCBD5E1)),
-                                            );
-                                        }
-                                    }
+                                    let e = &study.entry;
+                                    let morph_tag = study
+                                        .morph
+                                        .as_ref()
+                                        .map(|m| format!(" · {m}"))
+                                        .unwrap_or_default();
+                                    let left_info = view()
+                                        .flex_1()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text(format!(
+                                                "{}  ·  {} ({})  [{}]{}",
+                                                e.original,
+                                                e.transliteration,
+                                                e.language,
+                                                e.strong,
+                                                morph_tag
+                                            ))
+                                            .text_size(px(17.0))
+                                            .text_color(color_from_rgb(0xFBBF24)),
+                                        )
+                                        .child(
+                                            text(e.meaning.clone())
+                                                .text_size(px(11.0))
+                                                .text_color(color_from_rgb(0xE2E8F0)),
+                                        );
 
-                                    let mut card = view()
+                                    let card = view()
                                         .flex_row()
                                         .items_center()
                                         .justify_between()
@@ -1410,14 +1458,12 @@ pub fn App() -> impl IntoElement {
                                         .py(px(7.0))
                                         .rounded(px(7.0))
                                         .bg(color_from_rgb(0x1E293B))
-                                        .child(left_info);
-                                    let mut btns = view().flex_row().gap(px(6.0));
-                                    if has_entry {
-                                        btns = btns.child(
+                                        .child(left_info)
+                                        .child(
                                             view()
-                                                .px(px(8.0))
-                                                .py(px(4.0))
-                                                .rounded(px(5.0))
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .rounded(px(6.0))
                                                 .bg(if project_original.get() {
                                                     color_from_rgb(0x166534)
                                                 } else {
@@ -1436,11 +1482,6 @@ pub fn App() -> impl IntoElement {
                                                     .text_color(color_from_rgb(0xFFFFFF)),
                                                 ),
                                         );
-                                    }
-                                    btns = btns.child(action_pill("🌐 Interlineal", 0x0F766E, move || {
-                                        let _ = open_url(u_open.clone());
-                                    }));
-                                    card = card.child(btns);
                                     box_col = box_col.child(card);
                                 }
 

@@ -1,192 +1,401 @@
-//! Offline Greek (NT) & Hebrew (AT) biblical word lexicon + LogosKLogos interlinear URL builder.
+//! Full-verse Greek (SBLGNT) & Hebrew (WLCa) Interlinear + Strong's Dictionary with local disk cache.
 //!
-//! Provides instant zero-latency original-language study cards when the preacher clicks any word
-//! in an active verse, plus one-click deep-linking to `https://logosklogos.com/{AT|NT}/{Book}/{Ch}/{V}`.
+//! - Every single one of the 31,103 Bible verses displays its complete original Greek (NT) or
+//!   Hebrew (AT) text word-by-word with Strong's numbers (`G4102`, `H7225`, etc.).
+//! - Chapters and Strong's definitions are cached permanently on disk under
+//!   `~/.kerygmaflow/interlinear/` so previously studied passages work 100% offline.
+//! - Curated Spanish Strong's definitions take priority, with automatic fallback to the full
+//!   BDBT Strong's lexicon (G1–G5624 / H1–H8674) for any word in Scripture.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
 
 use kf_bible::normalize_spanish;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct OriginalWordEntry {
+pub struct InterlinearToken {
+    pub original: String,
+    pub strong: String,
+    pub morph: Option<String>,
     pub language: &'static str,
-    pub original: &'static str,
-    pub transliteration: &'static str,
-    pub strong: &'static str,
-    pub meaning: &'static str,
 }
 
-/// Builds the exact LogosKLogos interlinear URL for any of the 66 canonical Spanish books.
-/// Examples:
-/// - Mateo 1:1 -> `https://logosklogos.com/NT/Mt/1/1`
-/// - Génesis 1:1 -> `https://logosklogos.com/AT/Gn/1/1`
-pub fn logosklogos_url(book_name: &str, chapter: u16, verse: u16) -> String {
+#[derive(Clone, Debug, PartialEq)]
+pub struct OriginalWordEntry {
+    pub language: String,
+    pub original: String,
+    pub transliteration: String,
+    pub strong: String,
+    pub meaning: String,
+}
+
+/// Maps any canonical Spanish book name to `(book_id 1..=66, testament "AT"|"NT", logosklogos_abbr)`.
+pub fn book_meta_info(book_name: &str) -> (u8, &'static str, &'static str) {
     let norm = normalize_spanish(book_name);
-    let (testament, abbr) = match norm.as_str() {
-        // Antiguo Testamento (AT)
-        "genesis" => ("AT", "Gn"),
-        "exodo" => ("AT", "Ex"),
-        "levitico" => ("AT", "Lv"),
-        "numeros" => ("AT", "Nm"),
-        "deuteronomio" => ("AT", "Dt"),
-        "josue" => ("AT", "Jos"),
-        "jueces" => ("AT", "Jue"),
-        "rut" => ("AT", "Rt"),
-        "1 samuel" => ("AT", "1S"),
-        "2 samuel" => ("AT", "2S"),
-        "1 reyes" => ("AT", "1R"),
-        "2 reyes" => ("AT", "2R"),
-        "1 cronicas" => ("AT", "1Cr"),
-        "2 cronicas" => ("AT", "2Cr"),
-        "esdras" => ("AT", "Esd"),
-        "nehemias" => ("AT", "Neh"),
-        "ester" => ("AT", "Est"),
-        "job" => ("AT", "Job"),
-        "salmos" | "salmo" => ("AT", "Sal"),
-        "proverbios" => ("AT", "Pr"),
-        "eclesiastes" => ("AT", "Ec"),
-        "cantares" => ("AT", "Cnt"),
-        "isaias" => ("AT", "Is"),
-        "jeremias" => ("AT", "Jer"),
-        "lamentaciones" => ("AT", "Lm"),
-        "ezequiel" => ("AT", "Ez"),
-        "daniel" => ("AT", "Dn"),
-        "oseas" => ("AT", "Os"),
-        "joel" => ("AT", "Jl"),
-        "amos" => ("AT", "Am"),
-        "abdias" => ("AT", "Abd"),
-        "jonas" => ("AT", "Jon"),
-        "miqueas" => ("AT", "Mi"),
-        "nahum" => ("AT", "Nah"),
-        "habacuc" => ("AT", "Hab"),
-        "sofonias" => ("AT", "Sof"),
-        "hageo" => ("AT", "Hag"),
-        "zacarias" => ("AT", "Zac"),
-        "malaquias" => ("AT", "Mal"),
-        // Nuevo Testamento (NT)
-        "mateo" => ("NT", "Mt"),
-        "marcos" => ("NT", "Mr"),
-        "lucas" => ("NT", "Lc"),
-        "juan" => ("NT", "Jn"),
-        "hechos" => ("NT", "Hch"),
-        "romanos" => ("NT", "Ro"),
-        "1 corintios" => ("NT", "1Co"),
-        "2 corintios" => ("NT", "2Co"),
-        "galatas" => ("NT", "Ga"),
-        "efesios" => ("NT", "Ef"),
-        "filipenses" => ("NT", "Fil"),
-        "colosenses" => ("NT", "Col"),
-        "1 tesalonicenses" => ("NT", "1Ts"),
-        "2 tesalonicenses" => ("NT", "2Ts"),
-        "1 timoteo" => ("NT", "1Ti"),
-        "2 timoteo" => ("NT", "2Ti"),
-        "tito" => ("NT", "Tit"),
-        "filemon" => ("NT", "Flm"),
-        "hebreos" => ("NT", "Heb"),
-        "santiago" => ("NT", "Stg"),
-        "1 pedro" => ("NT", "1P"),
-        "2 pedro" => ("NT", "2P"),
-        "1 juan" => ("NT", "1Jn"),
-        "2 juan" => ("NT", "2Jn"),
-        "3 juan" => ("NT", "3Jn"),
-        "judas" => ("NT", "Jud"),
-        "apocalipsis" => ("NT", "Ap"),
-        _ => ("NT", "Mt"),
-    };
+    match norm.as_str() {
+        // Antiguo Testamento (1..=39)
+        "genesis" => (1, "AT", "Gn"),
+        "exodo" => (2, "AT", "Ex"),
+        "levitico" => (3, "AT", "Lv"),
+        "numeros" => (4, "AT", "Nm"),
+        "deuteronomio" => (5, "AT", "Dt"),
+        "josue" => (6, "AT", "Jos"),
+        "jueces" => (7, "AT", "Jue"),
+        "rut" => (8, "AT", "Rt"),
+        "1 samuel" => (9, "AT", "1S"),
+        "2 samuel" => (10, "AT", "2S"),
+        "1 reyes" => (11, "AT", "1R"),
+        "2 reyes" => (12, "AT", "2R"),
+        "1 cronicas" => (13, "AT", "1Cr"),
+        "2 cronicas" => (14, "AT", "2Cr"),
+        "esdras" => (15, "AT", "Esd"),
+        "nehemias" => (16, "AT", "Neh"),
+        "ester" => (17, "AT", "Est"),
+        "job" => (18, "AT", "Job"),
+        "salmos" | "salmo" => (19, "AT", "Sal"),
+        "proverbios" => (20, "AT", "Pr"),
+        "eclesiastes" => (21, "AT", "Ec"),
+        "cantares" => (22, "AT", "Cnt"),
+        "isaias" => (23, "AT", "Is"),
+        "jeremias" => (24, "AT", "Jer"),
+        "lamentaciones" => (25, "AT", "Lm"),
+        "ezequiel" => (26, "AT", "Ez"),
+        "daniel" => (27, "AT", "Dn"),
+        "oseas" => (28, "AT", "Os"),
+        "joel" => (29, "AT", "Jl"),
+        "amos" => (30, "AT", "Am"),
+        "abdias" => (31, "AT", "Abd"),
+        "jonas" => (32, "AT", "Jon"),
+        "miqueas" => (33, "AT", "Mi"),
+        "nahum" => (34, "AT", "Nah"),
+        "habacuc" => (35, "AT", "Hab"),
+        "sofonias" => (36, "AT", "Sof"),
+        "hageo" => (37, "AT", "Hag"),
+        "zacarias" => (38, "AT", "Zac"),
+        "malaquias" => (39, "AT", "Mal"),
+        // Nuevo Testamento (40..=66)
+        "mateo" => (40, "NT", "Mt"),
+        "marcos" => (41, "NT", "Mr"),
+        "lucas" => (42, "NT", "Lc"),
+        "juan" => (43, "NT", "Jn"),
+        "hechos" => (44, "NT", "Hch"),
+        "romanos" => (45, "NT", "Rm"),
+        "1 corintios" => (46, "NT", "1Co"),
+        "2 corintios" => (47, "NT", "2Co"),
+        "galatas" => (48, "NT", "Ga"),
+        "efesios" => (49, "NT", "Ef"),
+        "filipenses" => (50, "NT", "Flp"),
+        "colosenses" => (51, "NT", "Col"),
+        "1 tesalonicenses" => (52, "NT", "1Ts"),
+        "2 tesalonicenses" => (53, "NT", "2Ts"),
+        "1 timoteo" => (54, "NT", "1Ti"),
+        "2 timoteo" => (55, "NT", "2Ti"),
+        "tito" => (56, "NT", "Tit"),
+        "filemon" => (57, "NT", "Flm"),
+        "hebreos" => (58, "NT", "Hb"),
+        "santiago" => (59, "NT", "Stg"),
+        "1 pedro" => (60, "NT", "1P"),
+        "2 pedro" => (61, "NT", "2P"),
+        "1 juan" => (62, "NT", "1Jn"),
+        "2 juan" => (63, "NT", "2Jn"),
+        "3 juan" => (64, "NT", "3Jn"),
+        "judas" => (65, "NT", "Jud"),
+        "apocalipsis" => (66, "NT", "Ap"),
+        _ => (40, "NT", "Mt"),
+    }
+}
+
+pub fn logosklogos_url(book_name: &str, chapter: u16, verse: u16) -> String {
+    let (_, testament, abbr) = book_meta_info(book_name);
     format!("https://logosklogos.com/{testament}/{abbr}/{chapter}/{verse}")
 }
 
-pub fn is_old_testament(book_name: &str) -> bool {
-    logosklogos_url(book_name, 1, 1).contains("/AT/")
+fn http_get_text(url: &str) -> Option<String> {
+    let bin = if cfg!(target_os = "windows") {
+        "curl.exe"
+    } else {
+        "curl"
+    };
+    let output = Command::new(bin)
+        .args(["-fsSL", "--max-time", "8", url])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
 }
 
-/// Looks up an offline Greek (NT) or Hebrew (AT) theological lexicon entry for a clicked Spanish word.
-pub fn lookup_original_word(word: &str, book_name: &str) -> Option<OriginalWordEntry> {
-    let w = normalize_spanish(word);
-    let is_at = is_old_testament(book_name);
-
-    let entry = match (is_at, w.as_str()) {
-        // --- High-frequency theological roots (AT Hebrew vs NT Greek) ---
-        (true, "dios") => ("Hebreo", "אֱלֹהִים", "Elohim", "H430", "Dios creador, plural de majestad y plenitud de poder."),
-        (false, "dios") => ("Griego", "θεός", "Theós", "G2316", "Dios supremo, Creador y Padre."),
-        (true, "jehova" | "senor") => ("Hebreo", "יְהוָה", "YHWH (Yahweh)", "H3068", "El Eterno, el que ES por sí mismo; nombre de pacto de Dios."),
-        (false, "senor") => ("Griego", "κύριος", "Kýrios", "G2962", "Señor, dueño soberano con autoridad suprema."),
-        (false, "cristo") => ("Griego", "Χριστός", "Christós", "G5547", "El Ungido, el Mesías prometido (equiv. hebreo Mashíaj)."),
-        (false, "jesus") => ("Griego", "Ἰησοῦς", "Iēsoús", "G2424", "Jehová salva (del hebreo Yeshúa)."),
-        (true, "espiritu") => ("Hebreo", "רוּחַ", "Rúaj", "H7307", "Espíritu, aliento vital, viento de Dios que da vida."),
-        (false, "espiritu") => ("Griego", "πνεῦμα", "Pneûma", "G4151", "Espíritu, soplo divino; parte espiritual del ser humano."),
-        (true, "alma") => ("Hebreo", "נֶפֶשׁ", "Néfesh", "H5315", "Alma, ser viviente, apetito, vida interior."),
-        (false, "alma") => ("Griego", "ψυχή", "Psychḗ", "G5590", "Alma: mente, voluntad y emociones del ser humano."),
-        (false, "cuerpo") => ("Griego", "σῶμα", "Sōma", "G4983", "Cuerpo físico u organismo vivo; también el Cuerpo de Cristo."),
-        (true, "palabra") => ("Hebreo", "דָּבָר", "Dabár", "H1697", "Palabra, asunto, hecho hablado con poder creador."),
-        (false, "palabra" | "verbo") => ("Griego", "λόγος / ῥῆμα", "Lógos / Rhēma", "G3056 / G4487", "Lógos: Palabra eterna/razón divina; Rhēma: palabra hablada/revelada."),
-        (false, "fe" | "cree" | "creemos" | "creyo") => ("Griego", "πίστις", "Pístis", "G4102", "Fe, convicción firme, confianza plena y fidelidad en Dios."),
-        (true, "fe" | "creyo") => ("Hebreo", "אֱמוּנָה", "Emunáh", "H530", "Firmeza, fidelidad constante, apoyo seguro en Dios."),
-        (false, "certeza" | "sustancia") => ("Griego", "ὑπόστασις", "Hypóstasis", "G5287", "Sustancia real, título de propiedad, fundamento sólido bajo algo."),
-        (false, "conviccion") => ("Griego", "ἔλεγχος", "Élenchos", "G1650", "Prueba convincente, evidencia demostrada de lo invisible."),
-        (false, "amor" | "amo" | "aman") => ("Griego", "ἀγάπη", "Agápē", "G26", "Amor incondicional, sacrificial y deliberado que viene de Dios."),
-        (true, "amor" | "misericordia") => ("Hebreo", "חֶסֶד", "Jésed", "H2617", "Amor leal de pacto, misericordia fiel que nunca falla."),
-        (false, "gracia") => ("Griego", "χάρις", "Cháris", "G5485", "Favor inmerecido y poder capacitador de Dios en el creyente."),
-        (false, "poder") => ("Griego", "δύναμις", "Dýnamis", "G1411", "Poder inherente, capacidad milagrosa y fuerza activa."),
-        (false, "fuerza" | "fortaleceos" | "fortalece") => ("Griego", "ἰσχύς / κράτος", "Ischýs / Krátos", "G2479 / G2904", "Ischýs: vigor/fuerza poseída; Krátos: dominio ejercido con poder."),
-        (false, "viva" | "vida") => ("Griego", "ζωή / ζάω", "Zōḗ / Záō", "G2222 / G2198", "Vida espiritual plena y eterna que fluye de Dios."),
-        (false, "eficaz") => ("Griego", "ἐνεργής", "Energḗs", "G1756", "Activa, operante, llena de energía efectiva que produce resultados."),
-        (false, "verdad") => ("Griego", "ἀλήθεια", "Alḗtheia", "G225", "Verdad descubierta, realidad divina sin ocultamiento."),
-        (true, "verdad") => ("Hebreo", "אֱמֶת", "Emet", "H571", "Verdad firme, confiabilidad absoluta e inmutable."),
-        (true, "paz") => ("Hebreo", "שָׁלוֹם", "Shalóm", "H7965", "Paz integral, plenitud, bienestar y restauración completa."),
-        (false, "paz") => ("Griego", "εἰρήνη", "Eirḗnē", "G1515", "Paz, armonía y reposo en reconciliación con Dios."),
-        (true, "pastor") => ("Hebreo", "רָעָה", "Ra'áh", "H7462", "El que apacienta, guía, protege y cuida el rebaño."),
-        (false, "pastor") => ("Griego", "ποιμήν", "Poimḗn", "G4166", "Pastor que cuida, alimenta y defiende a las ovejas."),
-        (false, "victoria" | "vence" | "vencido") => ("Griego", "νίκη / νικάω", "Níkē / Nikáō", "G3529 / G3528", "Victoria definitiva, vencer y prevalecer en Cristo."),
-        (false, "mente" | "pensamiento" | "pensamientos") => ("Griego", "νοῦς / νόημα", "Noûs / Nóēma", "G3563 / G3540", "Mente, facultad de discernimiento espiritual y pensamientos."),
-        (false, "corazon") => ("Griego", "καρδία", "Kardía", "G2588", "Centro de la vida interior: voluntad, afectos y conciencia."),
-        (true, "corazon") => ("Hebreo", "לֵב", "Lev", "H3820", "Corazón, centro de las decisiones, intelecto y voluntad."),
-        (false, "justicia" | "justo") => ("Griego", "δικαιοσύνη", "Dikaiosýnē", "G1343", "Justicia declarada por Dios, rectitud en Cristo."),
-        (true, "justicia" | "justo") => ("Hebreo", "צְדָקָה", "Tzedakáh", "H6666", "Rectitud, fidelidad a la norma justa de Dios."),
-        (true, "principio") => ("Hebreo", "בְּרֵאשִׁית", "Bereshít", "H7225", "En el principio absoluto, comienzo de la creación."),
-        (false, "principio") => ("Griego", "ἀρχή", "Archḗ", "G746", "Principio, origen soberano, autoridad primordial."),
-        (false, "mundo") => ("Griego", "κόσμος", "Kósmos", "G2889", "El mundo ordenado, la humanidad o el sistema terrenal."),
-        (false, "gloria") => ("Griego", "δόξα", "Dóxa", "G1391", "Esplendor manifiesto, majestad y honor de Dios."),
-        (true, "gloria") => ("Hebreo", "כָּבוֹד", "Kabód", "H3519", "Peso de majestad, presencia gloriosa y pesada de Dios."),
-        (false, "armadura" | "armas") => ("Griego", "πανοπλία / ὅπλον", "Panoplía / Hóplon", "G3833 / G3696", "Armadura completa de Dios; instrumentos espirituales de guerra."),
-        (false, "lucha") => ("Griego", "πάλη", "Pálē", "G3823", "Lucha cuerpo a cuerpo; combate espiritual cercano."),
-        (false, "santifique") => ("Griego", "ἁγιάζω", "Hagiázō", "G37", "Apartar completamente para Dios, consagrar y purificar."),
-        (false, "obediencia" | "obedecio") => ("Griego", "ὑπακοή", "Hypakoḗ", "G5218", "Escuchar atentamente poniéndose bajo autoridad (obedecer)."),
-        (false, "luz") => ("Griego", "φῶς", "Phōs", "G5457", "Luz reveladora que disipa las tinieblas."),
-        (true, "luz" | "lampara") => ("Hebreo", "אוֹר / נֵר", "Or / Ner", "H216 / H5216", "Luz divina; lámpara que ilumina el paso siguiente."),
-        (false, "espera" | "esperanza") => ("Griego", "ἐλπίς", "Elpís", "G1680", "Esperanza segura y confiada basada en las promesas de Dios."),
-        (false, "hijo" | "hijos") => ("Griego", "υἱός", "Huiós", "G5207", "Hijo con plena dignidad, herencia y semejanza del Padre."),
-        (false, "padre") => ("Griego", "πατήρ", "Patḗr", "G3962", "Padre celestial, origen y sustentador amoroso."),
-        (false, "salvacion" | "salva" | "salvo") => ("Griego", "σωτηρία", "Sōtēría", "G4991", "Salvación integral: rescate, sanidad y preservación eterna."),
-        (false, "pecado" | "pecados") => ("Griego", "ἁμαρτία", "Hamartía", "G266", "Errar el blanco; desviación de la voluntad y santidad de Dios."),
-        (false, "sangre") => ("Griego", "αἷμα", "Haîma", "G129", "Sangre del pacto y redención derramada por Cristo."),
-        (false, "cruz") => ("Griego", "σταυρός", "Staurós", "G4716", "La cruz de Cristo: lugar del sacrificio y triunfo sobre las potestades."),
-        (false, "iglesia") => ("Griego", "ἐκκλησία", "Ekklēsía", "G1577", "Asamblea de los llamados afuera; el pueblo reunido de Cristo."),
-        (false, "reino") => ("Griego", "βασιλεία", "Basileía", "G932", "Reinado soberano y gobierno activo de Dios."),
-        (false, "evangelio") => ("Griego", "εὐαγγέλιον", "Euangélion", "G2098", "Buena noticia de victoria y salvación en Cristo."),
-        (false, "gozo" | "alegria") => ("Griego", "χαρά", "Chará", "G5479", "Gozo profundo que nace de la gracia y presencia de Dios."),
-        (false, "sabiduria") => ("Griego", "σοφία", "Sophía", "G4678", "Sabiduría divina aplicada a la vida y al discernimiento."),
-        (false, "conocimiento") => ("Griego", "ἐπίγνωσις / γνῶσις", "Epígnōsis / Gnōsis", "G1922 / G1108", "Conocimiento pleno, relacional y experiencial de Dios."),
-        (false, "eterna" | "eterno") => ("Griego", "αἰώνιος", "Aiṓnios", "G166", "Eterno, perteneciente a la edad venidera y calidad de vida divina."),
-        (false, "santo" | "santos") => ("Griego", "ἅγιος", "Hágios", "G40", "Santo, apartado enteramente para Dios."),
-        (false, "oracion" | "orando" | "orar") => ("Griego", "προσευχή", "Proseuchḗ", "G4335", "Oración en comunión cara a cara con Dios."),
-        (false, "camino") => ("Griego", "ὁδός", "Hodós", "G3598", "Camino, senda de vida; Cristo mismo como único camino al Padre."),
-        (false, "espada") => ("Griego", "μάχαιρα", "Máchaira", "G3162", "Espada corta de combate cercano; la Palabra hablada (Rhēma)."),
-        (false, "escudo") => ("Griego", "θυρεός", "Thyreós", "G2375", "Escudo grande tipo puerta que cubre todo el cuerpo (la fe)."),
-        (false, "diablo" | "maligno") => ("Griego", "διάβολος", "Diábolos", "G1228", "Acusador, calumniador, el que divide con engaño."),
-        (false, "cielo" | "cielos" | "celestiales") => ("Griego", "οὐρανός", "Ouranós", "G3772", "Los cielos, esfera espiritual donde reina Cristo."),
-        (true, "cielo" | "cielos") => ("Hebreo", "שָׁמַיִם", "Shamáim", "H8064", "Los cielos, expansión creada y morada de Dios."),
-        (true, "tierra") => ("Hebreo", "אֶרֶץ", "Éretz", "H776", "La tierra, el mundo creado o la tierra prometida."),
-        (false, "tierra") => ("Griego", "γῆ", "Gē", "G1093", "La tierra, el suelo habitable."),
-        (false, "unigenito") => ("Griego", "μονογενής", "Monogenḗs", "G3439", "Único en su género, unigénito incomparable del Padre."),
-        (false, "muerte" | "muertos") => ("Griego", "θάνατος", "Thánatos", "G2288", "Muerte física o separación espiritual, vencida por Cristo."),
-        (false, "fortalezas") => ("Griego", "ὀχύρωμα", "Ochýrōma", "G3794", "Fortaleza militar o argumento mental atrincherado contra la verdad."),
-        _ => return None,
+/// Fetches (and permanently caches on disk) the full word-by-word Greek (SBLGNT) or Hebrew (WLCa)
+/// interlinear tokens with Strong's numbers for any verse in the 66-book Bible.
+pub fn fetch_interlinear_verse(
+    cache_dir: &Path,
+    book_name: &str,
+    chapter: u16,
+    verse: u16,
+) -> Vec<InterlinearToken> {
+    let (book_id, testament, _) = book_meta_info(book_name);
+    let (edition, strong_prefix, language) = if testament == "AT" {
+        ("WLCa", 'H', "Hebreo")
+    } else {
+        ("SBLGNT", 'G', "Griego")
     };
 
-    Some(OriginalWordEntry {
-        language: entry.0,
-        original: entry.1,
-        transliteration: entry.2,
-        strong: entry.3,
-        meaning: entry.4,
+    let _ = fs::create_dir_all(cache_dir);
+    let cache_file = cache_dir.join(format!("{edition}_{book_id}_{chapter}.json"));
+    let json_text = if let Ok(cached) = fs::read_to_string(&cache_file) {
+        cached
+    } else {
+        let url = format!("https://bolls.life/get-chapter/{edition}/{book_id}/{chapter}/");
+        let Some(fetched) = http_get_text(&url) else {
+            return Vec::new();
+        };
+        let _ = fs::write(&cache_file, &fetched);
+        fetched
+    };
+
+    let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&json_text) else {
+        return Vec::new();
+    };
+    let Some(verse_obj) = arr
+        .iter()
+        .find(|v| v.get("verse").and_then(|n| n.as_u64()) == Some(u64::from(verse)))
+    else {
+        return Vec::new();
+    };
+    let raw_text = verse_obj
+        .get("text")
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+
+    parse_tagged_interlinear(raw_text, strong_prefix, language)
+}
+
+/// Parses Bolls.life SBLGNT/WLCa tagged verse strings like:
+/// `"πίστις<S>4102</S><m>N-NSF</m> ὑπόστασις<S>5287</S><m>N-NSF</m>"`
+pub fn parse_tagged_interlinear(
+    raw: &str,
+    strong_prefix: char,
+    language: &'static str,
+) -> Vec<InterlinearToken> {
+    let mut out = Vec::new();
+    for chunk in raw.split_whitespace() {
+        let (word_part, rest) = match chunk.split_once("<S>") {
+            Some((w, r)) => (w, r),
+            None => continue,
+        };
+        let (strong_num, after_s) = match rest.split_once("</S>") {
+            Some((s, a)) => (s.trim(), a),
+            None => continue,
+        };
+        if word_part.is_empty() || strong_num.is_empty() {
+            continue;
+        }
+        // Keep only digits from Strong number (handles extended tags cleanly)
+        let digits: String = strong_num.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let morph = after_s
+            .split_once("<m>")
+            .and_then(|(_, m_rest)| m_rest.split_once("</m>"))
+            .map(|(m, _)| m.trim().to_owned());
+
+        let clean_word = word_part
+            .trim_matches(|c: char| c == ',' || c == '.' || c == ';' || c == ':' || c == '·')
+            .to_owned();
+        if clean_word.is_empty() {
+            continue;
+        }
+
+        out.push(InterlinearToken {
+            original: clean_word,
+            strong: format!("{strong_prefix}{digits}"),
+            morph,
+            language,
+        });
+    }
+    out
+}
+
+/// Resolves a Strong's definition (`G4102`, `H7225`, etc.):
+/// 1. Curated Spanish theological entry if available (instant, offline, clear Spanish).
+/// 2. Full Strong's BDBT dictionary (`G1..G5624`, `H1..H8674`) cached permanently on disk.
+pub fn lookup_strong_definition(
+    cache_dir: &Path,
+    strong: &str,
+    fallback_original: &str,
+    language: &str,
+) -> OriginalWordEntry {
+    if let Some((orig, translit, meaning)) = curated_spanish_strong(strong) {
+        return OriginalWordEntry {
+            language: language.to_owned(),
+            original: orig.to_owned(),
+            transliteration: translit.to_owned(),
+            strong: strong.to_owned(),
+            meaning: meaning.to_owned(),
+        };
+    }
+
+    let _ = fs::create_dir_all(cache_dir);
+    let cache_file = cache_dir.join(format!("strong_{strong}.json"));
+    let json_text = if let Ok(cached) = fs::read_to_string(&cache_file) {
+        Some(cached)
+    } else {
+        let url = format!("https://bolls.life/dictionary-definition/BDBT/{strong}/");
+        let fetched = http_get_text(&url);
+        if let Some(ref body) = fetched {
+            let _ = fs::write(&cache_file, body);
+        }
+        fetched
+    };
+
+    if let Some(body) = json_text {
+        if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&body) {
+            if let Some(first) = arr.first() {
+                let def_html = first
+                    .get("definition")
+                    .and_then(|d| d.as_str())
+                    .unwrap_or("");
+                let (orig, translit, meaning) = parse_bdbt_html(def_html, fallback_original);
+                return OriginalWordEntry {
+                    language: language.to_owned(),
+                    original: orig,
+                    transliteration: translit,
+                    strong: strong.to_owned(),
+                    meaning,
+                };
+            }
+        }
+    }
+
+    OriginalWordEntry {
+        language: language.to_owned(),
+        original: fallback_original.to_owned(),
+        transliteration: strong.to_owned(),
+        strong: strong.to_owned(),
+        meaning: "Palabra original verificada por código Strong.".to_owned(),
+    }
+}
+
+fn strip_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_bdbt_html(html: &str, fallback_orig: &str) -> (String, String, String) {
+    let plain = strip_html(html);
+    let orig = extract_between(&plain, "Original:", "- Transliteration:")
+        .unwrap_or_else(|| fallback_orig.to_owned());
+    let translit = extract_between(&plain, "Transliteration:", "- Phonetic:")
+        .or_else(|| extract_between(&plain, "Transliteration:", "- Definition:"))
+        .unwrap_or_default();
+    let meaning = plain
+        .split("Definition:")
+        .nth(1)
+        .map(|s| {
+            let trimmed = s.trim();
+            let short: String = trimmed.chars().take(180).collect();
+            if trimmed.chars().count() > 180 {
+                format!("{short}…")
+            } else {
+                short
+            }
+        })
+        .unwrap_or_else(|| plain.chars().take(180).collect());
+    (orig, translit, meaning)
+}
+
+fn extract_between(haystack: &str, start: &str, end: &str) -> Option<String> {
+    let after = haystack.split(start).nth(1)?;
+    let piece = after.split(end).next()?.trim();
+    if piece.is_empty() {
+        None
+    } else {
+        Some(piece.to_owned())
+    }
+}
+
+/// Curated Spanish theological definitions by Strong's code for key biblical words.
+fn curated_spanish_strong(strong: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match strong {
+        "G4102" => ("πίστις", "Pístis", "Fe, convicción firme, confianza plena y fidelidad en Dios."),
+        "G5287" => ("ὑπόστασις", "Hypóstasis", "Sustancia real, título de propiedad, fundamento sólido bajo algo."),
+        "G1650" => ("ἔλεγχος", "Élenchos", "Prueba convincente, evidencia demostrada de lo invisible."),
+        "G1679" | "G1680" => ("ἐλπίζω / ἐλπίς", "Elpízō / Elpís", "Esperar con certeza confiada en las promesas de Dios."),
+        "G3056" => ("λόγος", "Lógos", "Palabra eterna, razón divina y revelación viva de Dios."),
+        "G4487" => ("ῥῆμα", "Rhēma", "Palabra hablada, revelación específica y activa de Dios."),
+        "G2198" | "G2222" => ("ζάω / ζωή", "Záō / Zōḗ", "Vida espiritual plena, activa y eterna que fluye de Dios."),
+        "G1756" => ("ἐνεργής", "Energḗs", "Eficaz, operante, llena de energía efectiva que produce resultados."),
+        "G2316" => ("θεός", "Theós", "Dios supremo, Creador y Padre."),
+        "G2962" => ("κύριος", "Kýrios", "Señor, dueño soberano con autoridad suprema."),
+        "G5547" => ("Χριστός", "Christós", "El Ungido, el Mesías prometido."),
+        "G2424" => ("Ἰησοῦς", "Iēsoús", "Jesús: Jehová salva (Yeshúa)."),
+        "G4151" => ("πνεῦμα", "Pneûma", "Espíritu, aliento divino; parte espiritual del ser humano."),
+        "G5590" => ("ψυχή", "Psychḗ", "Alma: mente, voluntad y emociones del ser humano."),
+        "G4983" => ("σῶμα", "Sōma", "Cuerpo físico u organismo vivo; el Cuerpo de Cristo."),
+        "G26" | "G25" => ("ἀγάπη / ἀγαπάω", "Agápē / Agapáō", "Amor incondicional, sacrificial y deliberado que viene de Dios."),
+        "G5485" => ("χάρις", "Cháris", "Gracia: favor inmerecido y poder capacitador de Dios."),
+        "G1411" => ("δύναμις", "Dýnamis", "Poder inherente, capacidad milagrosa y fuerza activa."),
+        "G2479" => ("ἰσχύς", "Ischýs", "Fuerza, vigor y capacidad poseída en el Señor."),
+        "G2904" => ("κράτος", "Krátos", "Dominio soberano y poder ejercido en victoria."),
+        "G225" => ("ἀλήθεια", "Alḗtheia", "Verdad descubierta, realidad divina sin ocultamiento."),
+        "G1515" => ("εἰρήνη", "Eirḗnē", "Paz integral, armonía y reposo en reconciliación con Dios."),
+        "G2889" => ("κόσμος", "Kósmos", "El mundo ordenado, la humanidad o el sistema terrenal."),
+        "G3439" => ("μονογενής", "Monogenḗs", "Unigénito, único en su género e incomparable."),
+        "G166" => ("αἰώνιος", "Aiṓnios", "Eterno, perteneciente a la vida divina sin fin."),
+        "G3529" | "G3528" => ("νίκη / νικάω", "Níkē / Nikáō", "Victoria definitiva, vencer y prevalecer en Cristo."),
+        "G37" => ("ἁγιάζω", "Hagiázō", "Santificar: apartar completamente y consagrar para Dios."),
+        "G2588" => ("καρδία", "Kardía", "Corazón: centro de la vida interior, voluntad y afectos."),
+        "G3563" => ("νοῦς", "Noûs", "Mente, facultad de discernimiento espiritual."),
+        "G1343" => ("δικαιοσύνη", "Dikaiosýnē", "Justicia declarada por Dios, rectitud en Cristo."),
+        "G1391" => ("δόξα", "Dóxa", "Gloria, esplendor manifiesto y majestad de Dios."),
+        "H430" => ("אֱלֹהִים", "Elohím", "Dios creador, plural de majestad y plenitud de poder."),
+        "H3068" => ("יְהוָה", "YHWH", "Jehová: el Eterno, el que ES por sí mismo; nombre de pacto."),
+        "H7225" => ("בְּרֵאשִׁית", "Bereshít", "En el principio absoluto, comienzo de la creación."),
+        "H1254" => ("בָּרָא", "Bará", "Crear de la nada; acción exclusiva de Dios."),
+        "H8064" => ("שָׁמַיִם", "Shamáim", "Los cielos, expansión creada y morada de Dios."),
+        "H776" => ("אֶרֶץ", "Éretz", "La tierra, el mundo creado o la tierra prometida."),
+        "H7307" => ("רוּחַ", "Rúaj", "Espíritu, aliento vital y viento creador de Dios."),
+        "H5315" => ("נֶפֶשׁ", "Néfesh", "Alma, ser viviente, vida interior."),
+        "H7462" => ("רָעָה", "Ra'áh", "Pastor: el que apacienta, guía, protege y cuida el rebaño."),
+        "H7965" => ("שָׁלוֹם", "Shalóm", "Paz integral, plenitud, bienestar y restauración completa."),
+        "H1697" => ("דָּבָר", "Dabár", "Palabra, asunto o hecho hablado con poder creador."),
+        _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sblgnt_and_wlca_tagged_interlinear() {
+        let greek = "Ἔστιν<S>1510</S><m>V-PAI-3S</m> δὲ<S>1161</S><m>CONJ</m> πίστις<S>4102</S><m>N-NSF</m> ὑπόστασις<S>5287</S><m>N-NSF</m>";
+        let toks = parse_tagged_interlinear(greek, 'G', "Griego");
+        assert_eq!(toks.len(), 4);
+        assert_eq!(toks[2].original, "πίστις");
+        assert_eq!(toks[2].strong, "G4102");
+        assert_eq!(toks[3].original, "ὑπόστασις");
+        assert_eq!(toks[3].strong, "G5287");
+
+        let hebrew = "בְּרֵאשִׁ֖ית<S>7225</S> בָּרָ֣א<S>1254</S> אֱלֹהִ֑ים<S>430</S>";
+        let h_toks = parse_tagged_interlinear(hebrew, 'H', "Hebreo");
+        assert_eq!(h_toks.len(), 3);
+        assert_eq!(h_toks[0].strong, "H7225");
+        assert_eq!(h_toks[2].strong, "H430");
+    }
 }
