@@ -1,5 +1,6 @@
 //! Local Wi-Fi projection server (`axum` + WebSocket `/ws` + self-contained `/stage` HTML + QR matrix).
 
+mod control_html;
 mod stage_html;
 
 use std::net::{SocketAddr, UdpSocket};
@@ -8,11 +9,11 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse};
-use axum::routing::get;
-use axum::Router;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use kf_domain::ThemeConfig;
 use qrcode::{Color as QrColor, QrCode};
 use serde::{Deserialize, Serialize};
@@ -57,10 +58,41 @@ pub struct StageServerInfo {
     pub qr_modules: Vec<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteSceneDto {
+    pub index: u32,
+    pub title: String,
+    pub media_kind: String,
+    pub subtitle: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteSuggestionDto {
+    pub start_id: u32,
+    pub end_id: u32,
+    pub reference_label: String,
+    pub preview_text: String,
+    pub in_sermon: bool,
+}
+
+/// Optional bidirectional controller allowing `/control` mobile browsers to drive the live session.
+pub trait RemoteController: Send + Sync {
+    fn scenes(&self) -> Vec<RemoteSceneDto>;
+    fn search(&self, query: &str) -> Vec<RemoteSuggestionDto>;
+    fn next_slide(&self) -> Result<(), String>;
+    fn prev_slide(&self) -> Result<(), String>;
+    fn jump_slide(&self, index: u32) -> Result<(), String>;
+    fn clear_overlay(&self) -> Result<(), String>;
+    fn project_ids(&self, start_id: u32, end_id: u32) -> Result<(), String>;
+    fn toggle_freeze(&self) -> Result<bool, String>;
+    fn toggle_blackout(&self) -> Result<bool, String>;
+}
+
 struct SharedState {
     latest_json: RwLock<String>,
     tx: broadcast::Sender<String>,
     assets_dir: Option<PathBuf>,
+    controller: Option<Arc<dyn RemoteController>>,
 }
 
 pub struct StageServerHandle {
@@ -84,6 +116,15 @@ impl StageServerHandle {
         initial: StageBroadcastPayload,
         assets_dir: Option<PathBuf>,
     ) -> Result<Self, StageServerError> {
+        Self::start_with_controller(bind_port, initial, assets_dir, None)
+    }
+
+    pub fn start_with_controller(
+        bind_port: u16,
+        initial: StageBroadcastPayload,
+        assets_dir: Option<PathBuf>,
+        controller: Option<Arc<dyn RemoteController>>,
+    ) -> Result<Self, StageServerError> {
         let initial_json = serde_json::to_string(&initial)
             .map_err(|e| StageServerError::Runtime(e.to_string()))?;
 
@@ -92,6 +133,7 @@ impl StageServerHandle {
             latest_json: RwLock::new(initial_json),
             tx,
             assets_dir,
+            controller,
         });
 
         let (ready_tx, ready_rx) = oneshot::channel::<Result<u16, String>>();
@@ -129,6 +171,16 @@ impl StageServerHandle {
                     let app = Router::new()
                         .route("/", get(serve_stage_html))
                         .route("/stage", get(serve_stage_html))
+                        .route("/control", get(serve_control_html))
+                        .route("/api/scenes", get(api_scenes))
+                        .route("/api/search", get(api_search))
+                        .route("/api/next", post(api_next))
+                        .route("/api/prev", post(api_prev))
+                        .route("/api/jump", post(api_jump))
+                        .route("/api/clear", post(api_clear))
+                        .route("/api/project", post(api_project))
+                        .route("/api/freeze", post(api_freeze))
+                        .route("/api/blackout", post(api_blackout))
                         .route("/assets/*file", get(serve_asset))
                         .route("/ws", get(ws_handler))
                         .route("/health", get(|| async { "ok" }))
@@ -205,6 +257,103 @@ impl Drop for StageServerHandle {
 
 async fn serve_stage_html() -> Html<&'static str> {
     Html(stage_html::STAGE_HTML)
+}
+
+async fn serve_control_html() -> Html<&'static str> {
+    Html(control_html::CONTROL_HTML)
+}
+
+#[derive(Deserialize)]
+struct SearchParams {
+    q: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct JumpBody {
+    index: u32,
+}
+
+#[derive(Deserialize)]
+struct ProjectBody {
+    start_id: u32,
+    end_id: u32,
+}
+
+async fn api_scenes(State(state): State<Arc<SharedState>>) -> Json<Vec<RemoteSceneDto>> {
+    let list = state
+        .controller
+        .as_ref()
+        .map(|c| c.scenes())
+        .unwrap_or_default();
+    Json(list)
+}
+
+async fn api_search(
+    Query(params): Query<SearchParams>,
+    State(state): State<Arc<SharedState>>,
+) -> Json<Vec<RemoteSuggestionDto>> {
+    let q = params.q.unwrap_or_default();
+    let list = state
+        .controller
+        .as_ref()
+        .map(|c| c.search(&q))
+        .unwrap_or_default();
+    Json(list)
+}
+
+async fn api_next(State(state): State<Arc<SharedState>>) -> StatusCode {
+    if let Some(c) = state.controller.as_ref() {
+        let _ = c.next_slide();
+    }
+    StatusCode::OK
+}
+
+async fn api_prev(State(state): State<Arc<SharedState>>) -> StatusCode {
+    if let Some(c) = state.controller.as_ref() {
+        let _ = c.prev_slide();
+    }
+    StatusCode::OK
+}
+
+async fn api_jump(
+    State(state): State<Arc<SharedState>>,
+    Json(body): Json<JumpBody>,
+) -> StatusCode {
+    if let Some(c) = state.controller.as_ref() {
+        let _ = c.jump_slide(body.index);
+    }
+    StatusCode::OK
+}
+
+async fn api_clear(State(state): State<Arc<SharedState>>) -> StatusCode {
+    if let Some(c) = state.controller.as_ref() {
+        let _ = c.clear_overlay();
+    }
+    StatusCode::OK
+}
+
+async fn api_project(
+    State(state): State<Arc<SharedState>>,
+    Json(body): Json<ProjectBody>,
+) -> StatusCode {
+    if let Some(c) = state.controller.as_ref() {
+        let _ = c.project_ids(body.start_id, body.end_id);
+    }
+    StatusCode::OK
+}
+
+async fn api_freeze(State(state): State<Arc<SharedState>>) -> StatusCode {
+    if let Some(c) = state.controller.as_ref() {
+        let _ = c.toggle_freeze();
+    }
+    StatusCode::OK
+}
+
+async fn api_blackout(State(state): State<Arc<SharedState>>) -> StatusCode {
+    if let Some(c) = state.controller.as_ref() {
+        let _ = c.toggle_blackout();
+    }
+    StatusCode::OK
 }
 
 async fn serve_asset(

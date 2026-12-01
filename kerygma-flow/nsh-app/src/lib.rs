@@ -23,7 +23,9 @@ use lexicon::{
     InterlinearToken, OriginalWordEntry, fetch_interlinear_verse, logosklogos_url,
     lookup_strong_definition,
 };
+#[cfg(not(target_os = "ios"))]
 use nsh_core::desktop::WindowMode;
+#[cfg(not(target_os = "ios"))]
 use nsh_core::element::desktop::{displays, window as app_window};
 use nsh_core::element::{ImageSrc, input};
 use nsh_core::file_dialog::OpenDialog;
@@ -103,18 +105,45 @@ fn home_dir() -> PathBuf {
 }
 
 /// Resolves `RVR1960.kfb` in portable order:
-/// 1. Next to the executable (`./bibles/RVR1960.kfb`) — zero-setup portable Windows/macOS ZIP!
-/// 2. User data directory (`~/.kerygmaflow/bibles/RVR1960.kfb` or `%USERPROFILE%\.kerygmaflow\bibles\RVR1960.kfb`).
+/// 1. On iOS: writable `Documents/kerygmaflow/RVR1960.kfb` (auto-copying bundled `.kfb` if present).
+/// 2. Next to the executable (`./bibles/RVR1960.kfb`) — zero-setup portable Windows/macOS ZIP!
+/// 3. User data directory (`~/.kerygmaflow/bibles/RVR1960.kfb` or `%USERPROFILE%\.kerygmaflow\bibles\RVR1960.kfb`).
 fn resolve_default_kfb_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let portable = dir.join("bibles").join("RVR1960.kfb");
-            if portable.exists() {
-                return portable;
+    #[cfg(target_os = "ios")]
+    {
+        let docs_dir = home_dir().join("Documents").join("kerygmaflow");
+        let _ = std::fs::create_dir_all(&docs_dir);
+        let target = docs_dir.join("RVR1960.kfb");
+        if !target.exists() {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    for cand in [
+                        dir.join("RVR1960.kfb"),
+                        dir.join("bibles").join("RVR1960.kfb"),
+                    ] {
+                        if cand.exists() {
+                            let _ = std::fs::copy(&cand, &target);
+                            break;
+                        }
+                    }
+                }
             }
         }
+        return target;
     }
-    home_dir().join(".kerygmaflow").join("bibles").join("RVR1960.kfb")
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let portable = dir.join("bibles").join("RVR1960.kfb");
+                if portable.exists() {
+                    return portable;
+                }
+            }
+        }
+        home_dir().join(".kerygmaflow").join("bibles").join("RVR1960.kfb")
+    }
 }
 
 /// Resolves Whisper STT model (`ggml-base.bin`) in portable order:
@@ -386,7 +415,14 @@ pub fn App() -> impl IntoElement {
     let interlinear_loading = signal(false);
     let selected_study = signal(Option::<SelectedOriginalStudy>::None);
     let project_original = signal(false);
-    let interlinear_cache_dir = home_dir().join(".kerygmaflow").join("interlinear");
+    let interlinear_cache_dir = if cfg!(target_os = "ios") {
+        home_dir()
+            .join("Documents")
+            .join("kerygmaflow")
+            .join("interlinear")
+    } else {
+        home_dir().join(".kerygmaflow").join("interlinear")
+    };
     let img_cache: RgbaSlideCache = Arc::new(Mutex::new(HashMap::new()));
 
     // Automatically load full-verse Greek (SBLGNT) or Hebrew (WLCa) interlinear with Strong's
@@ -687,6 +723,650 @@ pub fn App() -> impl IntoElement {
         }
     };
 
+    #[cfg(target_os = "ios")]
+    {
+        let active_tab = signal(0_u8); // 0 = En Vivo, 1 = Biblia + Strong, 2 = Guion + AirDrop/Archivos
+        let sess_nav = session.clone();
+        let sess_pick = session.clone();
+        let sess_scene = session.clone();
+        let apply_nav = apply_deltas.clone();
+        let apply_scene = apply_deltas.clone();
+        let cache_preview = img_cache.clone();
+        let run_search_cb = run_search.clone();
+        let project_submit_cb = run_project_query.clone();
+        let import_doc_cb = import_doc.clone();
+        let toggle_ws_cb = toggle_ws.clone();
+        let sync_theme_tpl = sync_theme.clone();
+        let interlinear_cache_ios = interlinear_cache_dir.clone();
+
+        return view()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .flex_col()
+            .bg(color_from_rgb(0x0B0E14))
+            .pt(px(52.0))
+            .pb(px(22.0))
+            .px(px(12.0))
+            .gap(px(8.0))
+            // Mobile Top Header
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        view()
+                            .flex_col()
+                            .child(
+                                text("KerygmaFlow")
+                                    .text_size(px(18.0))
+                                    .text_color(color_from_rgb(0xF8FAFC)),
+                            )
+                            .child(
+                                text(move || {
+                                    let ver = active_version.get();
+                                    let ws = ws_info
+                                        .get()
+                                        .map(|i| i.url)
+                                        .unwrap_or_else(|| "Stage inactivo".to_owned());
+                                    format!("{ver} · {ws}")
+                                })
+                                .text_size(px(10.0))
+                                .text_color(color_from_rgb(0x94A3B8)),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                view()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(8.0))
+                                    .bg(move || {
+                                        if qr_panel_open.get() {
+                                            color_from_rgb(0x166534)
+                                        } else if ws_info.get().is_some() {
+                                            color_from_rgb(0x0F766E)
+                                        } else {
+                                            color_from_rgb(0x1E293B)
+                                        }
+                                    })
+                                    .on_press(move || qr_panel_open.update(|v| *v = !*v))
+                                    .child(
+                                        text("📡 Stage QR")
+                                            .text_size(px(12.0))
+                                            .text_color(color_from_rgb(0xFFFFFF)),
+                                    ),
+                            ),
+                    ),
+            )
+            // Collapsible Stage QR Card (iPhone → Church Projector PC/TV/iPad over Wi-Fi)
+            .child(dynamic(move || {
+                if !qr_panel_open.get() {
+                    return view().into_element();
+                }
+                let toggle_ws_panel = toggle_ws_cb.clone();
+                let mut card = view()
+                    .w_full()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(color_from_rgb(0x161B22));
+                if let Some(info) = ws_info.get() {
+                    let url_copy = info.url.clone();
+                    if let Some(src) = build_qr_rgba(&info, 4) {
+                        card = card.child(
+                            view()
+                                .w(px(140.0))
+                                .h(px(140.0))
+                                .rounded(px(8.0))
+                                .overflow_hidden()
+                                .bg(color_from_rgb(0xFFFFFF))
+                                .child(
+                                    image(src)
+                                        .w(px(140.0))
+                                        .h(px(140.0))
+                                        .object_fit(ResizeMode::Contain),
+                                ),
+                        );
+                    }
+                    card = card
+                        .child(
+                            text(format!("📺 Proyector: {}", info.url))
+                                .text_size(px(12.0))
+                                .text_color(color_from_rgb(0x34D399)),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap(px(8.0))
+                                .child(action_pill("📋 Copiar URL", 0x1D4ED8, move || {
+                                    let _ = set_clipboard(url_copy.clone());
+                                    status_line.set("✓ URL Stage copiada".to_owned());
+                                }))
+                                .child(action_pill("⏹ Apagar", 0x991B1B, toggle_ws_panel))
+                                .child(action_pill("Cerrar", 0x334155, move || {
+                                    qr_panel_open.set(false);
+                                })),
+                        );
+                } else {
+                    card = card
+                        .child(
+                            text("Activa Stage WebSocket para proyectar desde este iPhone por Wi-Fi")
+                                .text_size(px(12.0))
+                                .text_color(color_from_rgb(0x94A3B8)),
+                        )
+                        .child(action_pill("▶ Activar Stage (8787)", 0x0F766E, toggle_ws_panel));
+                }
+                card.into_element()
+            }))
+            // Main Tab Body
+            .child(dynamic(move || {
+                let tab = active_tab.get();
+                match tab {
+                    // TAB 0: EN VIVO (Preview + Big Thumb Controls + Templates)
+                    0 => {
+                        let s_prev = sess_nav.clone();
+                        let ap_prev = apply_nav.clone();
+                        let s_next = sess_nav.clone();
+                        let ap_next = apply_nav.clone();
+                        let s_clr = sess_nav.clone();
+                        let s_frz = sess_nav.clone();
+                        let sync_tpl = sync_theme_tpl.clone();
+                        view()
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(0.0))
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_h(px(180.0))
+                                    .rounded(px(12.0))
+                                    .overflow_hidden()
+                                    .child(render_stage_surface(
+                                        projected,
+                                        selected_study,
+                                        project_original,
+                                        scenes,
+                                        active_scene_idx,
+                                        template,
+                                        font_scale,
+                                        blackout,
+                                        cache_preview.clone(),
+                                        true,
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .items_center()
+                                            .py(px(14.0))
+                                            .rounded(px(10.0))
+                                            .bg(color_from_rgb(0x1D4ED8))
+                                            .on_press(move || {
+                                                let cur = active_scene_idx.get();
+                                                if cur > 0 {
+                                                    if let Ok(Some(tr)) =
+                                                        s_prev.manual_jump(cur - 1, now_ms())
+                                                    {
+                                                        ap_prev(&tr.deltas);
+                                                    }
+                                                }
+                                            })
+                                            .child(
+                                                text("◀ Anterior")
+                                                    .text_size(px(15.0))
+                                                    .text_color(color_from_rgb(0xFFFFFF)),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .items_center()
+                                            .py(px(14.0))
+                                            .rounded(px(10.0))
+                                            .bg(color_from_rgb(0x1D4ED8))
+                                            .on_press(move || {
+                                                let target = active_scene_idx.get() + 1;
+                                                if (target as usize) < scenes.get().len() {
+                                                    if let Ok(Some(tr)) =
+                                                        s_next.manual_jump(target, now_ms())
+                                                    {
+                                                        ap_next(&tr.deltas);
+                                                    }
+                                                }
+                                            })
+                                            .child(
+                                                text("Siguiente ▶")
+                                                    .text_size(px(15.0))
+                                                    .text_color(color_from_rgb(0xFFFFFF)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .gap(px(6.0))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .items_center()
+                                            .py(px(10.0))
+                                            .rounded(px(8.0))
+                                            .bg(color_from_rgb(0x334155))
+                                            .on_press(move || {
+                                                let _ = s_clr.clear_overlay(now_ms());
+                                                projected.set(None);
+                                                status_line.set("↩ Volvió a diapositiva".to_owned());
+                                            })
+                                            .child(
+                                                text("↩ Slide")
+                                                    .text_size(px(13.0))
+                                                    .text_color(color_from_rgb(0xFFFFFF)),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .items_center()
+                                            .py(px(10.0))
+                                            .rounded(px(8.0))
+                                            .bg(move || {
+                                                if frozen.get() {
+                                                    color_from_rgb(0xD97706)
+                                                } else {
+                                                    color_from_rgb(0x0F766E)
+                                                }
+                                            })
+                                            .on_press(move || {
+                                                let next = !frozen.get();
+                                                let _ = s_frz.set_freeze(next, now_ms());
+                                                frozen.set(next);
+                                            })
+                                            .child(
+                                                text(move || {
+                                                    if frozen.get() { "❄ Frozen" } else { "❄ Freeze" }
+                                                })
+                                                .text_size(px(13.0))
+                                                .text_color(color_from_rgb(0xFFFFFF)),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .items_center()
+                                            .py(px(10.0))
+                                            .rounded(px(8.0))
+                                            .bg(move || {
+                                                if blackout.get() {
+                                                    color_from_rgb(0x991B1B)
+                                                } else {
+                                                    color_from_rgb(0x1E293B)
+                                                }
+                                            })
+                                            .on_press(move || blackout.update(|b| *b = !*b))
+                                            .child(
+                                                text(move || {
+                                                    if blackout.get() { "⬛ ON" } else { "⬛ Blackout" }
+                                                })
+                                                .text_size(px(13.0))
+                                                .text_color(color_from_rgb(0xFFFFFF)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                scroll().horizontal().w_full().child(
+                                    view()
+                                        .flex_row()
+                                        .gap(px(6.0))
+                                        .child(template_pill(
+                                            FfiTemplateId::CinematicStory,
+                                            template,
+                                            font_scale,
+                                            sync_tpl.clone(),
+                                        ))
+                                        .child(template_pill(
+                                            FfiTemplateId::ExpositoryEditorial,
+                                            template,
+                                            font_scale,
+                                            sync_tpl.clone(),
+                                        ))
+                                        .child(template_pill(
+                                            FfiTemplateId::PureMinimal,
+                                            template,
+                                            font_scale,
+                                            sync_tpl.clone(),
+                                        ))
+                                        .child(template_pill(
+                                            FfiTemplateId::HighContrastStage,
+                                            template,
+                                            font_scale,
+                                            sync_tpl,
+                                        )),
+                                ),
+                            )
+                            .into_element()
+                    }
+                    // TAB 1: BIBLIA + INTERLINEAL ESPAÑOL -> GRIEGO/HEBREO STRONG
+                    1 => {
+                        let rs = run_search_cb.clone();
+                        let ps = project_submit_cb.clone();
+                        let sp = sess_pick.clone();
+                        let ap = apply_deltas.clone();
+                        let cache_dir_ios = interlinear_cache_ios.clone();
+
+                        let mut sug_col = view().w_full().flex_col().gap(px(6.0));
+                        for s in suggestions.get() {
+                            let sid = s.start_id;
+                            let eid = s.end_id;
+                            let label = s.reference_label.clone();
+                            let label_press = label.clone();
+                            let prev = s.preview_text.clone();
+                            let in_s = s.in_sermon;
+                            let sess_c = sp.clone();
+                            let ap_c = ap.clone();
+                            sug_col = sug_col.child(
+                                view()
+                                    .w_full()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .p(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(color_from_rgb(0x161B22))
+                                    .on_press(move || {
+                                        if let Ok(tr) = sess_c.project_passage_ids(sid, eid, now_ms()) {
+                                            ap_c(&tr.deltas);
+                                            suggestions.set(Vec::new());
+                                            status_line.set(format!("✓ Proyectado: {label_press}"));
+                                        }
+                                    })
+                                    .child(
+                                        text(if in_s {
+                                            format!("★ {label}")
+                                        } else {
+                                            label.clone()
+                                        })
+                                        .text_size(px(14.0))
+                                        .text_color(color_from_rgb(0xF59E0B)),
+                                    )
+                                    .child(
+                                        text(prev)
+                                            .text_size(px(12.0))
+                                            .text_color(color_from_rgb(0xCBD5E1)),
+                                    ),
+                            );
+                        }
+
+                        let mut inter_box = view().w_full().flex_col().gap(px(6.0));
+                        if let Some(p) = projected.get() {
+                            if let Some(fv) = p.verses.first() {
+                                let url_btn = logosklogos_url(&fv.book_name, fv.chapter, fv.verse);
+                                let toks = interlinear_tokens.get();
+                                let mut chips = view().flex_row().gap(px(6.0));
+                                for tok in &toks {
+                                    let is_sel = selected_study.get().is_some_and(|s| {
+                                        s.entry.strong == tok.strong && s.spanish == tok.spanish
+                                    });
+                                    let d = cache_dir_ios.clone();
+                                    let sp_l = tok.spanish.clone();
+                                    let sc = tok.strong.clone();
+                                    let ow = tok.original.clone();
+                                    let lg = tok.language.to_owned();
+                                    let mp = tok.morph.clone();
+                                    chips = chips.child(
+                                        view()
+                                            .flex_col()
+                                            .items_center()
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(8.0))
+                                            .bg(if is_sel {
+                                                color_from_rgb(0xF59E0B)
+                                            } else {
+                                                color_from_rgb(0x1E3A5F)
+                                            })
+                                            .on_press(move || {
+                                                let d2 = d.clone();
+                                                let sp2 = sp_l.clone();
+                                                let sc2 = sc.clone();
+                                                let ow2 = ow.clone();
+                                                let lg2 = lg.clone();
+                                                let mp2 = mp.clone();
+                                                spawn(async move {
+                                                    if let Ok(e) = blocking(move || {
+                                                        lookup_strong_definition(&d2, &sc2, &ow2, &lg2)
+                                                    })
+                                                    .await
+                                                    {
+                                                        selected_study.set(Some(
+                                                            SelectedOriginalStudy {
+                                                                spanish: sp2,
+                                                                entry: e,
+                                                                morph: mp2,
+                                                            },
+                                                        ));
+                                                    }
+                                                });
+                                            })
+                                            .child(
+                                                text(tok.spanish.clone())
+                                                    .text_size(px(13.0))
+                                                    .text_color(if is_sel {
+                                                        color_from_rgb(0x0B0E14)
+                                                    } else {
+                                                        color_from_rgb(0xF8FAFC)
+                                                    }),
+                                            )
+                                            .child(
+                                                text(format!("{} · {}", tok.original, tok.strong))
+                                                    .text_size(px(10.0))
+                                                    .text_color(if is_sel {
+                                                        color_from_rgb(0x0B0E14)
+                                                    } else {
+                                                        color_from_rgb(0xFBBF24)
+                                                    }),
+                                            ),
+                                    );
+                                }
+
+                                inter_box = inter_box
+                                    .p(px(10.0))
+                                    .rounded(px(10.0))
+                                    .bg(color_from_rgb(0x161B22))
+                                    .child(
+                                        view()
+                                            .w_full()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                text(format!("📖 {}", p.reference))
+                                                    .text_size(px(13.0))
+                                                    .text_color(color_from_rgb(0xF59E0B)),
+                                            )
+                                            .child(action_pill("🌐 LogosKLogos", 0x0F766E, move || {
+                                                let _ = open_url(url_btn.clone());
+                                            })),
+                                    )
+                                    .child(scroll().horizontal().w_full().child(chips));
+
+                                if let Some(study) = selected_study.get() {
+                                    let e = &study.entry;
+                                    inter_box = inter_box.child(
+                                        view()
+                                            .w_full()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .p(px(10.0))
+                                            .rounded(px(8.0))
+                                            .bg(color_from_rgb(0x1E293B))
+                                            .child(
+                                                text(format!(
+                                                    "«{}» → {} · {} [{}]",
+                                                    study.spanish, e.original, e.transliteration, e.strong
+                                                ))
+                                                .text_size(px(14.0))
+                                                .text_color(color_from_rgb(0xFBBF24)),
+                                            )
+                                            .child(
+                                                text(e.meaning.clone())
+                                                    .text_size(px(12.0))
+                                                    .text_color(color_from_rgb(0xE2E8F0)),
+                                            )
+                                            .child(
+                                                view()
+                                                    .items_center()
+                                                    .py(px(8.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(if project_original.get() {
+                                                        color_from_rgb(0x166534)
+                                                    } else {
+                                                        color_from_rgb(0x1D4ED8)
+                                                    })
+                                                    .on_press(move || {
+                                                        project_original.update(|v| *v = !*v)
+                                                    })
+                                                    .child(
+                                                        text(if project_original.get() {
+                                                            "📺 Proyectando en Stage ●"
+                                                        } else {
+                                                            "📺 Proyectar debajo del versículo"
+                                                        })
+                                                        .text_size(px(12.0))
+                                                        .text_color(color_from_rgb(0xFFFFFF)),
+                                                    ),
+                                            ),
+                                    );
+                                }
+                            }
+                        }
+
+                        view()
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(0.0))
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                input()
+                                    .w_full()
+                                    .px(px(12.0))
+                                    .py(px(10.0))
+                                    .rounded(px(10.0))
+                                    .bg(color_from_rgb(0x161B22))
+                                    .text_color(color_from_rgb(0xF8FAFC))
+                                    .placeholder("Buscar cita (Heb 11:1) o palabras...")
+                                    .value(query)
+                                    .on_change(move |txt: &str| {
+                                        query.set(txt.to_owned());
+                                        rs(txt);
+                                    })
+                                    .on_submit(move |_txt: &str| ps()),
+                            )
+                            .child(
+                                scroll()
+                                    .flex_1()
+                                    .w_full()
+                                    .child(view().w_full().flex_col().gap(px(8.0)).child(sug_col).child(inter_box)),
+                            )
+                            .into_element()
+                    }
+                    // TAB 2: GUION + IMPORTAR PPT / PDF / WORD (AirDrop / Archivos)
+                    _ => {
+                        let imp = import_doc_cb.clone();
+                        let mut list = view().w_full().flex_col().gap(px(6.0));
+                        let active = active_scene_idx.get();
+                        for sc in scenes.get() {
+                            let idx = sc.index;
+                            let is_act = idx == active;
+                            let s_c = sess_scene.clone();
+                            let ap_c = apply_scene.clone();
+                            list = list.child(
+                                view()
+                                    .w_full()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .p(px(11.0))
+                                    .rounded(px(8.0))
+                                    .bg(if is_act {
+                                        color_from_rgb(0x1D4ED8)
+                                    } else {
+                                        color_from_rgb(0x161B22)
+                                    })
+                                    .on_press(move || {
+                                        if let Ok(Some(tr)) = s_c.manual_jump(idx, now_ms()) {
+                                            ap_c(&tr.deltas);
+                                            active_tab.set(0);
+                                        }
+                                    })
+                                    .child(
+                                        text(format!("{}. {}", idx + 1, sc.title))
+                                            .text_size(px(14.0))
+                                            .text_color(color_from_rgb(0xF8FAFC)),
+                                    )
+                                    .child(
+                                        text(sc.subtitle)
+                                            .text_size(px(11.0))
+                                            .text_color(color_from_rgb(0xCBD5E1)),
+                                    ),
+                            );
+                        }
+                        view()
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(0.0))
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                view()
+                                    .w_full()
+                                    .items_center()
+                                    .py(px(12.0))
+                                    .rounded(px(10.0))
+                                    .bg(color_from_rgb(0x0F766E))
+                                    .on_press(move || imp())
+                                    .child(
+                                        text("📥 Importar PPT / PDF / Word (AirDrop / Archivos)")
+                                            .text_size(px(14.0))
+                                            .text_color(color_from_rgb(0xFFFFFF)),
+                                    ),
+                            )
+                            .child(scroll().flex_1().w_full().child(list))
+                            .into_element()
+                    }
+                }
+            }))
+            // Mobile Bottom Navigation Bar (3 Thumb Tabs)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .pt(px(4.0))
+                    .child(mobile_tab_btn("📺 En Vivo", 0, active_tab))
+                    .child(mobile_tab_btn("📖 Biblia", 1, active_tab))
+                    .child(mobile_tab_btn("🎞 Guion", 2, active_tab)),
+            )
+            .into_element();
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
     let sess_main = session.clone();
     let img_cache_main = img_cache.clone();
     let main_content = move || {
@@ -955,34 +1635,45 @@ pub fn App() -> impl IntoElement {
                                 ),
                         );
                     }
+                    let control_url = info.url.replace("/stage", "/control");
+                    let control_copy = control_url.clone();
                     panel = panel.child(
                         view()
                             .flex_1()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .child(
                                 text("● Stage WebSocket ACTIVO (escanea el QR desde tablet, TV o navegador)")
                                     .text_size(px(13.0))
                                     .text_color(color_from_rgb(0x34D399)),
                             )
                             .child(
-                                text(info.url.clone())
-                                    .text_size(px(14.0))
+                                text(format!("📺 Proyector: {}", info.url))
+                                    .text_size(px(13.0))
                                     .text_color(color_from_rgb(0xF8FAFC)),
+                            )
+                            .child(
+                                text(format!("📱 Control Remoto Móvil: {control_url}"))
+                                    .text_size(px(12.0))
+                                    .text_color(color_from_rgb(0x38BDF8)),
                             )
                             .child(
                                 view()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(action_pill("📋 Copiar URL", 0x1D4ED8, move || {
+                                    .gap(px(6.0))
+                                    .child(action_pill("📋 Copiar Stage", 0x1D4ED8, move || {
                                         let _ = set_clipboard(url_copy.clone());
-                                        status_line.set(format!("✓ URL copiada: {url_copy}"));
+                                        status_line.set(format!("✓ URL Stage copiada: {url_copy}"));
                                     }))
-                                    .child(action_pill("🌐 Abrir en Navegador", 0x0F766E, move || {
+                                    .child(action_pill("📱 Copiar Control", 0x0369A1, move || {
+                                        let _ = set_clipboard(control_copy.clone());
+                                        status_line.set(format!("✓ URL Control copiada: {control_copy}"));
+                                    }))
+                                    .child(action_pill("🌐 Abrir Stage", 0x0F766E, move || {
                                         let _ = open_url(url_open.clone());
                                     }))
-                                    .child(action_pill("⏹ Desactivar Stage", 0x991B1B, toggle_ws_panel))
+                                    .child(action_pill("⏹ Apagar", 0x991B1B, toggle_ws_panel))
                                     .child(action_pill("Cerrar", 0x334155, move || {
                                         qr_panel_open.set(false);
                                     })),
@@ -1634,6 +2325,36 @@ pub fn App() -> impl IntoElement {
         .title("KerygmaFlow — Assistant")
         .default_size(size(px(1120.0), px(720.0)))
         .content(main_content)
+        .into_element()
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn mobile_tab_btn(label: &'static str, idx: u8, active_tab: Signal<u8>) -> impl IntoElement {
+    view()
+        .flex_1()
+        .items_center()
+        .py(px(11.0))
+        .rounded(px(10.0))
+        .bg(move || {
+            if active_tab.get() == idx {
+                color_from_rgb(0x1D4ED8)
+            } else {
+                color_from_rgb(0x161B22)
+            }
+        })
+        .on_press(move || active_tab.set(idx))
+        .child(
+            text(label)
+                .text_size(px(13.0))
+                .text_color(move || {
+                    if active_tab.get() == idx {
+                        color_from_rgb(0xFFFFFF)
+                    } else {
+                        color_from_rgb(0x94A3B8)
+                    }
+                }),
+        )
 }
 
 fn action_pill(label: &'static str, bg_hex: u32, on_click: impl Fn() + 'static) -> impl IntoElement {

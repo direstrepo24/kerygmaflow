@@ -12,7 +12,10 @@ use kf_domain::{Cue, CueKind, DecisionTrace, Scene, SceneMedia, Sermon, StageDel
 use kf_engine::{EngineConfig, KerygmaEngine};
 use kf_importer::import_document_with_assets;
 use kf_llm_router::{GemmaRouterHandle, GraphRagContext, RouterAction};
-use kf_stage_server::{StageBroadcastPayload, StageServerHandle, StageVerseDto};
+use kf_stage_server::{
+    RemoteController, RemoteSceneDto, RemoteSuggestionDto, StageBroadcastPayload,
+    StageServerHandle, StageVerseDto,
+};
 use kf_storage::KerygmaStorage;
 use thiserror::Error;
 
@@ -414,10 +417,22 @@ impl KerygmaSession {
             build_stage_payload(&bible, &eng, &hl)
         };
 
-        let handle = StageServerHandle::start_with_assets(
+        let controller: Arc<dyn RemoteController> = Arc::new(SessionRemoteController {
+            bible: Arc::clone(&self.bible),
+            engine: Arc::clone(&self.engine),
+            highlighted_words: Arc::clone(&self.highlighted_words),
+            stage_server: Arc::clone(&self.stage_server),
+            live_queue: Arc::clone(&self.live_queue),
+            started_at: self.started_at,
+            frozen: Mutex::new(false),
+            blackout: Mutex::new(false),
+        });
+
+        let handle = StageServerHandle::start_with_controller(
             port,
             initial_payload,
             Some(self.assets_dir.clone()),
+            Some(controller),
         )
         .map_err(|e| FfiError::StageServer { msg: e.to_string() })?;
         let ffi_info = server_info_to_ffi(handle.info());
@@ -1075,6 +1090,203 @@ fn sync_highlights_and_broadcast(
             let payload = build_stage_payload(bible, engine, &hl_snapshot);
             srv.publish(&payload);
         }
+    }
+}
+
+struct SessionRemoteController {
+    bible: Arc<RwLock<Arc<BibleStore>>>,
+    engine: Arc<Mutex<KerygmaEngine<Arc<BibleStore>>>>,
+    highlighted_words: Arc<Mutex<Vec<u16>>>,
+    stage_server: Arc<Mutex<Option<StageServerHandle>>>,
+    live_queue: Arc<Mutex<LiveQueue>>,
+    started_at: Instant,
+    frozen: Mutex<bool>,
+    blackout: Mutex<bool>,
+}
+
+impl SessionRemoteController {
+    fn ts(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+    fn push_trace(&self, tr: DecisionTrace) {
+        if let Ok(mut q) = self.live_queue.lock() {
+            q.pending_traces.push(tr.into());
+        }
+    }
+}
+
+impl RemoteController for SessionRemoteController {
+    fn scenes(&self) -> Vec<RemoteSceneDto> {
+        let Ok(bible) = self.bible.read() else {
+            return Vec::new();
+        };
+        let Ok(eng) = self.engine.lock() else {
+            return Vec::new();
+        };
+        eng.sermon()
+            .scenes
+            .iter()
+            .map(|s| {
+                let (media_kind, subtitle) = match &s.media {
+                    SceneMedia::Blank => ("blank".to_string(), String::new()),
+                    SceneMedia::TitleCard { title, subtitle } => (
+                        "Texto".to_string(),
+                        subtitle.clone().unwrap_or_else(|| title.clone()),
+                    ),
+                    SceneMedia::ImageAsset { asset_key, .. } => {
+                        ("Imagen".to_string(), asset_key.clone())
+                    }
+                    SceneMedia::Passage {
+                        start_id, end_id, ..
+                    } => (
+                        "Cita".to_string(),
+                        format_range_label(&bible, *start_id, *end_id),
+                    ),
+                };
+                RemoteSceneDto {
+                    index: s.index,
+                    title: s.title.clone(),
+                    media_kind,
+                    subtitle,
+                }
+            })
+            .collect()
+    }
+
+    fn search(&self, query: &str) -> Vec<RemoteSuggestionDto> {
+        let Ok(bible) = self.bible.read() else {
+            return Vec::new();
+        };
+        let Ok(eng) = self.engine.lock() else {
+            return Vec::new();
+        };
+        bible
+            .suggest_verses(query, eng.sermon_scope(), 12)
+            .into_iter()
+            .map(|s| RemoteSuggestionDto {
+                start_id: s.start_id,
+                end_id: s.end_id,
+                reference_label: s.reference_label,
+                preview_text: s.preview_text,
+                in_sermon: s.in_sermon,
+            })
+            .collect()
+    }
+
+    fn next_slide(&self) -> Result<(), String> {
+        let bible = self.bible.read().map_err(|_| "lock")?;
+        let mut eng = self.engine.lock().map_err(|_| "lock")?;
+        let target = eng.current_scene() + 1;
+        if (target as usize) < eng.sermon().scenes.len() {
+            if let Some(tr) = eng.manual_jump(target, self.ts()) {
+                sync_highlights_and_broadcast(
+                    &bible,
+                    &eng,
+                    &tr,
+                    &self.highlighted_words,
+                    &self.stage_server,
+                );
+                self.push_trace(tr);
+            }
+        }
+        Ok(())
+    }
+
+    fn prev_slide(&self) -> Result<(), String> {
+        let bible = self.bible.read().map_err(|_| "lock")?;
+        let mut eng = self.engine.lock().map_err(|_| "lock")?;
+        let cur = eng.current_scene();
+        if cur > 0 {
+            if let Some(tr) = eng.manual_jump(cur - 1, self.ts()) {
+                sync_highlights_and_broadcast(
+                    &bible,
+                    &eng,
+                    &tr,
+                    &self.highlighted_words,
+                    &self.stage_server,
+                );
+                self.push_trace(tr);
+            }
+        }
+        Ok(())
+    }
+
+    fn jump_slide(&self, index: u32) -> Result<(), String> {
+        let bible = self.bible.read().map_err(|_| "lock")?;
+        let mut eng = self.engine.lock().map_err(|_| "lock")?;
+        if let Some(tr) = eng.manual_jump(index, self.ts()) {
+            sync_highlights_and_broadcast(
+                &bible,
+                &eng,
+                &tr,
+                &self.highlighted_words,
+                &self.stage_server,
+            );
+            self.push_trace(tr);
+        }
+        Ok(())
+    }
+
+    fn clear_overlay(&self) -> Result<(), String> {
+        let bible = self.bible.read().map_err(|_| "lock")?;
+        let mut eng = self.engine.lock().map_err(|_| "lock")?;
+        let tr = eng.clear_overlay(self.ts());
+        sync_highlights_and_broadcast(
+            &bible,
+            &eng,
+            &tr,
+            &self.highlighted_words,
+            &self.stage_server,
+        );
+        self.push_trace(tr);
+        Ok(())
+    }
+
+    fn project_ids(&self, start_id: u32, end_id: u32) -> Result<(), String> {
+        let bible = self.bible.read().map_err(|_| "lock")?;
+        let mut eng = self.engine.lock().map_err(|_| "lock")?;
+        let tr = eng.project_passage_ids(start_id, end_id, self.ts());
+        sync_highlights_and_broadcast(
+            &bible,
+            &eng,
+            &tr,
+            &self.highlighted_words,
+            &self.stage_server,
+        );
+        self.push_trace(tr);
+        Ok(())
+    }
+
+    fn toggle_freeze(&self) -> Result<bool, String> {
+        let mut f = self.frozen.lock().map_err(|_| "lock")?;
+        *f = !*f;
+        let next = *f;
+        let mut eng = self.engine.lock().map_err(|_| "lock")?;
+        let tr = eng.set_freeze(next, self.ts());
+        self.push_trace(tr);
+        Ok(next)
+    }
+
+    fn toggle_blackout(&self) -> Result<bool, String> {
+        let mut b = self.blackout.lock().map_err(|_| "lock")?;
+        *b = !*b;
+        let is_black = *b;
+        let bible = self.bible.read().map_err(|_| "lock")?;
+        let eng = self.engine.lock().map_err(|_| "lock")?;
+        if let Ok(guard) = self.stage_server.lock() {
+            if let Some(srv) = guard.as_ref() {
+                let mut payload = build_stage_payload(&bible, &eng, &[]);
+                if is_black {
+                    payload.scene_title.clear();
+                    payload.scene_subtitle.clear();
+                    payload.image_url = None;
+                    payload.passage_ref = None;
+                    payload.verses.clear();
+                }
+                srv.publish(&payload);
+            }
+        }
+        Ok(is_black)
     }
 }
 

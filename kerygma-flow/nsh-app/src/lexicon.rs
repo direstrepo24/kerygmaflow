@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::time::Duration;
 
 use kf_bible::normalize_spanish;
 
@@ -113,19 +113,11 @@ pub fn logosklogos_url(book_name: &str, chapter: u16, verse: u16) -> String {
 }
 
 fn http_get_text(url: &str) -> Option<String> {
-    let bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
-    let output = Command::new(bin)
-        .args(["-fsSL", "--max-time", "8", url])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(6))
+        .timeout(Duration::from_secs(10))
+        .build();
+    agent.get(url).call().ok()?.into_string().ok()
 }
 
 /// Fetches (and permanently caches on disk) the full word-by-word Spanish ↔ Greek (SBLGNT) or
@@ -544,40 +536,29 @@ fn translate_en_to_es_cached(cache_dir: &Path, strong: &str, english_def: &str) 
         }
     }
 
-    let bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
-    let output = Command::new(bin)
-        .args([
-            "-fsSL",
-            "-G",
-            "--max-time",
-            "6",
-            "https://api.mymemory.translated.net/get",
-            "--data-urlencode",
-            "langpair=en|es",
-            "--data-urlencode",
-            &format!("q={trimmed}"),
-        ])
-        .output();
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(Duration::from_secs(8))
+        .build();
+    let resp = agent
+        .get("https://api.mymemory.translated.net/get")
+        .query("langpair", "en|es")
+        .query("q", trimmed)
+        .call();
 
-    if let Ok(out) = output {
-        if out.status.success() {
-            if let Ok(body) = String::from_utf8(out.stdout) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-                    if let Some(tr) = val
-                        .get("responseData")
-                        .and_then(|d| d.get("translatedText"))
-                        .and_then(|t| t.as_str())
-                    {
-                        let clean = tr.trim();
-                        // Guard against API quota warning text
-                        if !clean.is_empty() && !clean.contains("MYMEMORY WARNING") {
-                            let _ = fs::write(&es_cache, clean);
-                            return clean.to_owned();
-                        }
+    if let Ok(ok_resp) = resp {
+        if let Ok(body) = ok_resp.into_string() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                if let Some(tr) = val
+                    .get("responseData")
+                    .and_then(|d| d.get("translatedText"))
+                    .and_then(|t| t.as_str())
+                {
+                    let clean = tr.trim();
+                    // Guard against API quota warning text
+                    if !clean.is_empty() && !clean.contains("MYMEMORY WARNING") {
+                        let _ = fs::write(&es_cache, clean);
+                        return clean.to_owned();
                     }
                 }
             }
