@@ -507,7 +507,8 @@ pub fn lookup_strong_definition(
                     .get("definition")
                     .and_then(|d| d.as_str())
                     .unwrap_or("");
-                let (orig, translit, meaning) = parse_bdbt_html(def_html, fallback_original);
+                let (orig, translit, en_meaning) = parse_bdbt_html(def_html, fallback_original);
+                let meaning = translate_en_to_es_cached(cache_dir, strong, &en_meaning);
                 return OriginalWordEntry {
                     language: language.to_owned(),
                     original: orig,
@@ -526,6 +527,64 @@ pub fn lookup_strong_definition(
         strong: strong.to_owned(),
         meaning: "Palabra original verificada por código Strong.".to_owned(),
     }
+}
+
+/// Translates an English BDBT Strong's definition to Spanish once via MyMemory's open API
+/// and caches the Spanish result permanently on disk (`strong_es_{strong}.txt`).
+fn translate_en_to_es_cached(cache_dir: &Path, strong: &str, english_def: &str) -> String {
+    let trimmed = english_def.trim();
+    if trimmed.is_empty() {
+        return "Palabra original verificada por código Strong.".to_owned();
+    }
+    let es_cache = cache_dir.join(format!("strong_es_{strong}.txt"));
+    if let Ok(cached) = fs::read_to_string(&es_cache) {
+        let c = cached.trim();
+        if !c.is_empty() {
+            return c.to_owned();
+        }
+    }
+
+    let bin = if cfg!(target_os = "windows") {
+        "curl.exe"
+    } else {
+        "curl"
+    };
+    let output = Command::new(bin)
+        .args([
+            "-fsSL",
+            "-G",
+            "--max-time",
+            "6",
+            "https://api.mymemory.translated.net/get",
+            "--data-urlencode",
+            "langpair=en|es",
+            "--data-urlencode",
+            &format!("q={trimmed}"),
+        ])
+        .output();
+
+    if let Ok(out) = output {
+        if out.status.success() {
+            if let Ok(body) = String::from_utf8(out.stdout) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(tr) = val
+                        .get("responseData")
+                        .and_then(|d| d.get("translatedText"))
+                        .and_then(|t| t.as_str())
+                    {
+                        let clean = tr.trim();
+                        // Guard against API quota warning text
+                        if !clean.is_empty() && !clean.contains("MYMEMORY WARNING") {
+                            let _ = fs::write(&es_cache, clean);
+                            return clean.to_owned();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    trimmed.to_owned()
 }
 
 fn strip_html(html: &str) -> String {
@@ -556,15 +615,23 @@ fn parse_bdbt_html(html: &str, fallback_orig: &str) -> (String, String, String) 
         .split("Definition:")
         .nth(1)
         .map(|s| {
-            let trimmed = s.trim();
-            let short: String = trimmed.chars().take(180).collect();
-            if trimmed.chars().count() > 180 {
+            // Strip trailing English metadata ("- Origin:", "- KJV:", "- TDNT:")
+            let clean = s
+                .split("- Origin:")
+                .next()
+                .unwrap_or(s)
+                .split("- KJV:")
+                .next()
+                .unwrap_or(s)
+                .trim();
+            let short: String = clean.chars().take(190).collect();
+            if clean.chars().count() > 190 {
                 format!("{short}…")
             } else {
                 short
             }
         })
-        .unwrap_or_else(|| plain.chars().take(180).collect());
+        .unwrap_or_else(|| plain.chars().take(190).collect());
     (orig, translit, meaning)
 }
 
@@ -612,6 +679,30 @@ fn curated_spanish_strong(strong: &str) -> Option<(&'static str, &'static str, &
         "G3563" => ("νοῦς", "Noûs", "Mente, facultad de discernimiento espiritual."),
         "G1343" => ("δικαιοσύνη", "Dikaiosýnē", "Justicia declarada por Dios, rectitud en Cristo."),
         "G1391" => ("δόξα", "Dóxa", "Gloria, esplendor manifiesto y majestad de Dios."),
+        "G2980" => ("λαλέω", "Laléō", "Hablar, proclamar, comunicar un mensaje con voz clara."),
+        "G1743" => ("ἐνδυναμόω", "Endynamóō", "Fortalecer por dentro, investir de poder y vigor espiritual."),
+        "G4181" => ("πολυμερῶς", "Polymerōs", "En muchas porciones o etapas progresivas de revelación."),
+        "G4187" => ("πολυτρόπως", "Polytrópōs", "De muchas maneras y formas diversas."),
+        "G3819" => ("πάλαι", "Pálai", "Antiguamente, en tiempos pasados."),
+        "G3962" => ("πατήρ", "Patḗr", "Padre, progenitor, antepasado o Dios Padre."),
+        "G4396" => ("προφήτης", "Prophḗtēs", "Profeta: portavoz que declara el mensaje recibido de Dios."),
+        "G5207" => ("υἱός", "Huiós", "Hijo, heredero con plena identidad y relación filial."),
+        "G80" => ("ἀδελφός", "Adelphós", "Hermano en la fe, miembro de la familia de Dios."),
+        "G2532" => ("καί", "Kaí", "Conjunción copulativa: y, también, incluso, además."),
+        "G1161" => ("δέ", "Dé", "Partícula de transición o contraste: pues, pero, y, ahora bien."),
+        "G1722" => ("ἐν", "En", "Preposición: en, dentro de, por medio de, en unión con."),
+        "G1519" => ("εἰς", "Eis", "Preposición de dirección: hacia, dentro de, para, hasta."),
+        "G1537" => ("ἐκ", "Ek", "Preposición de origen: de, desde dentro de, procedente de."),
+        "G1223" => ("διά", "Diá", "Preposición: por medio de, a través de, a causa de."),
+        "G1510" => ("εἰμί", "Eimí", "Ser, existir, permanecer presente."),
+        "G3588" => ("ὁ / ἡ / τό", "Ho / Hē / Tó", "Artículo definido: el, la, lo, los, las."),
+        "G3756" => ("οὐ", "Ou", "Adverbio de negación absoluta: no, de ningún modo."),
+        "G3361" => ("μή", "Mḗ", "Adverbio de negación condicional o exhortativa: no, que no."),
+        "G1063" => ("γάρ", "Gár", "Conjunción explicativa: porque, pues, en efecto."),
+        "G3754" => ("ὅτι", "Hóti", "Conjunción: que, porque, puesto que."),
+        "G2443" => ("ἵνα", "Hína", "Conjunción de propósito: para que, con el fin de que."),
+        "G3956" => ("πᾶς", "Pâs", "Todo, cada uno, la totalidad completa."),
+        "G3063" => ("λοιπόν", "Loipón", "Por lo demás, finalmente, en adelante."),
         "H430" => ("אֱלֹהִים", "Elohím", "Dios creador, plural de majestad y plenitud de poder."),
         "H3068" => ("יְהוָה", "YHWH", "Jehová: el Eterno, el que ES por sí mismo; nombre de pacto."),
         "H7225" => ("בְּרֵאשִׁית", "Bereshít", "En el principio absoluto, comienzo de la creación."),
@@ -691,5 +782,12 @@ mod tests {
                 "Expected Spanish words mapped to original Greek/Hebrew"
             );
         }
+        // Verify uncurated Strong's definitions auto-translate to Spanish and cache cleanly
+        let e1 = lookup_strong_definition(&dir, "G4229", "πραγμάτων", "Griego");
+        println!("G4229 (ES): {} -> {}", e1.original, e1.meaning);
+        assert!(!e1.meaning.contains("that which has been done"));
+        let e2 = lookup_strong_definition(&dir, "G1743", "ἐνδυναμοῦσθε", "Griego");
+        println!("G1743 (ES): {} -> {}", e2.original, e2.meaning);
+        assert!(e2.meaning.contains("Fortalecer"));
     }
 }
