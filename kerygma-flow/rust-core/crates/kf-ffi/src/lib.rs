@@ -10,7 +10,7 @@ use kf_audio_stt::{ExternalAudioPipeline, LiveMicHandle, WhisperStt};
 use kf_bible::{build_sample_rvr1960_kfb, BibleStore};
 use kf_domain::{Cue, CueKind, DecisionTrace, Scene, SceneMedia, Sermon, StageDelta, TemplateId, ThemeConfig};
 use kf_engine::{EngineConfig, KerygmaEngine};
-use kf_importer::import_document_with_assets;
+use kf_importer::{import_document_with_assets, import_image_files_to_sermon};
 use kf_llm_router::{GemmaRouterHandle, GraphRagContext, RouterAction};
 use kf_stage_server::{
     RemoteController, RemoteSceneDto, RemoteSuggestionDto, StageBroadcastPayload,
@@ -737,6 +737,91 @@ impl KerygmaSession {
             &self.stage_server,
         );
         Ok(trace.into())
+    }
+
+    /// Imports one or multiple files: `.pptx`, `.pdf`, `.docx`, `.md`, `.txt`, or image(s)
+    /// (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.gif`).
+    pub fn import_media_files(
+        &self,
+        file_paths: Vec<String>,
+        timestamp_ms: u64,
+    ) -> Result<FfiDecisionTrace, FfiError> {
+        if file_paths.is_empty() {
+            return Err(FfiError::Import {
+                msg: "No se seleccionaron archivos".to_string(),
+            });
+        }
+        let all_images = file_paths.iter().all(|p| {
+            matches!(
+                Path::new(p)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref(),
+                Some("png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif")
+            )
+        });
+        if all_images {
+            let paths: Vec<PathBuf> = file_paths.into_iter().map(PathBuf::from).collect();
+            let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+            let mut sermon =
+                import_image_files_to_sermon(&paths, &bible, Some(&self.assets_dir))
+                    .map_err(|e| FfiError::Import { msg: e.to_string() })?;
+            let mut engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+            sermon.default_theme = engine.theme();
+            if let Ok(storage) = self.storage.lock() {
+                let _ = storage.save_sermon(&sermon);
+            }
+            let trace = engine.load_sermon(sermon, timestamp_ms);
+            sync_highlights_and_broadcast(
+                &bible,
+                &engine,
+                &trace,
+                &self.highlighted_words,
+                &self.stage_server,
+            );
+            Ok(trace.into())
+        } else {
+            self.import_sermon_document(file_paths[0].clone(), timestamp_ms)
+        }
+    }
+
+    /// Appends one or more image slides (`.png`, `.jpg`, `.jpeg`, `.webp`) to the active sermon
+    /// without replacing existing PPTX/PDF slides.
+    pub fn append_image_files(
+        &self,
+        file_paths: Vec<String>,
+        timestamp_ms: u64,
+    ) -> Result<FfiDecisionTrace, FfiError> {
+        if file_paths.is_empty() {
+            return Err(FfiError::Import {
+                msg: "No se seleccionaron imágenes".to_string(),
+            });
+        }
+        let paths: Vec<PathBuf> = file_paths.into_iter().map(PathBuf::from).collect();
+        let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+        let extra = import_image_files_to_sermon(&paths, &bible, Some(&self.assets_dir))
+            .map_err(|e| FfiError::Import { msg: e.to_string() })?;
+        let mut engine = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let mut sermon = engine.sermon().clone();
+        let start_idx = sermon.scenes.len() as u32;
+        for (offset, mut sc) in extra.scenes.into_iter().enumerate() {
+            sc.index = start_idx + offset as u32;
+            sermon.scenes.push(sc);
+        }
+        if let Ok(storage) = self.storage.lock() {
+            let _ = storage.save_sermon(&sermon);
+        }
+        let trace = engine.load_sermon(sermon, timestamp_ms);
+        let jump_tr = engine.manual_jump(start_idx, timestamp_ms).unwrap_or(trace);
+        sync_highlights_and_broadcast(
+            &bible,
+            &engine,
+            &jump_tr,
+            &self.highlighted_words,
+            &self.stage_server,
+        );
+        Ok(jump_tr.into())
     }
 
     pub fn get_current_theme(&self) -> Result<FfiThemeConfig, FfiError> {

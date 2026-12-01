@@ -657,7 +657,7 @@ pub fn App() -> impl IntoElement {
         }
     };
 
-    // Import PPTX / PDF / DOCX / MD / TXT via native OS file picker
+    // Import PPTX / PDF / DOCX / MD / TXT / Images (.png, .jpg, .webp) via native OS file picker
     let import_doc = {
         let sess = session.clone();
         let apply = apply_deltas.clone();
@@ -665,18 +665,23 @@ pub fn App() -> impl IntoElement {
             let sess_bg = sess.clone();
             let apply_after = apply.clone();
             spawn(async move {
-                let picked = pick_paths(OpenDialog::default()).await;
+                let mut dlg = OpenDialog::default();
+                dlg.multiple = true;
+                let picked = pick_paths(dlg).await;
                 let Ok(Some(paths)) = picked else {
                     return;
                 };
-                let Some(path) = paths.into_iter().next() else {
+                if paths.is_empty() {
                     return;
-                };
-                let path_str = path.to_string_lossy().into_owned();
-                status_line.set(format!("📂 Importando {}...", path_str));
+                }
+                let path_strs: Vec<String> = paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                status_line.set(format!("📂 Importando {} archivo(s)...", path_strs.len()));
                 let sess_run = sess_bg.clone();
                 let res =
-                    blocking(move || sess_run.import_sermon_document(path_str, now_ms())).await;
+                    blocking(move || sess_run.import_media_files(path_strs, now_ms())).await;
                 match res {
                     Ok(Ok(trace)) => {
                         let sc = sess_bg.get_scenes().unwrap_or_default();
@@ -702,6 +707,53 @@ pub fn App() -> impl IntoElement {
                     }
                     Err(e) => {
                         status_line.set(format!("⚠ Error tarea importación: {e}"));
+                    }
+                }
+            });
+        }
+    };
+
+    // Append one or more image slides (.png/.jpg/.webp) to the current sermon without replacing PPTX/PDF
+    let append_images = {
+        let sess = session.clone();
+        let apply = apply_deltas.clone();
+        move || {
+            let sess_bg = sess.clone();
+            let apply_after = apply.clone();
+            spawn(async move {
+                let mut dlg = OpenDialog::default();
+                dlg.multiple = true;
+                let picked = pick_paths(dlg).await;
+                let Ok(Some(paths)) = picked else {
+                    return;
+                };
+                if paths.is_empty() {
+                    return;
+                }
+                let path_strs: Vec<String> = paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let added = path_strs.len();
+                status_line.set(format!("🖼 Agregando {added} imagen(es)..."));
+                let sess_run = sess_bg.clone();
+                let res =
+                    blocking(move || sess_run.append_image_files(path_strs, now_ms())).await;
+                match res {
+                    Ok(Ok(trace)) => {
+                        let sc = sess_bg.get_scenes().unwrap_or_default();
+                        let count = sc.len();
+                        scenes.set(sc);
+                        projected.set(None);
+                        apply_after(&trace.deltas);
+                        scope_size.set(sess_bg.sermon_scope_size());
+                        status_line.set(format!("✓ +{added} imagen(es) agregada(s) ({count} total)"));
+                    }
+                    Ok(Err(e)) => {
+                        status_line.set(format!("⚠ Error imagen: {e}"));
+                    }
+                    Err(e) => {
+                        status_line.set(format!("⚠ Error tarea imagen: {e}"));
                     }
                 }
             });
@@ -759,6 +811,7 @@ pub fn App() -> impl IntoElement {
         let run_search_cb = run_search.clone();
         let project_submit_cb = run_project_query.clone();
         let import_doc_cb = import_doc.clone();
+        let append_img_cb = append_images.clone();
         let toggle_ws_cb = toggle_ws.clone();
         let sync_theme_tpl = sync_theme.clone();
         let interlinear_cache_ios = interlinear_cache_dir.clone();
@@ -1310,9 +1363,10 @@ pub fn App() -> impl IntoElement {
                             )
                             .into_element()
                     }
-                    // TAB 2: GUION + IMPORTAR PPT / PDF / WORD (AirDrop / Archivos)
+                    // TAB 2: GUION + IMPORTAR PPT / PDF / IMAGENES (AirDrop / Archivos)
                     _ => {
                         let imp = import_doc_cb.clone();
+                        let app_img = append_img_cb.clone();
                         let mut list = view().w_full().flex_col().gap(px(6.0));
                         let active = active_scene_idx.get();
                         for sc in scenes.get() {
@@ -1359,15 +1413,35 @@ pub fn App() -> impl IntoElement {
                             .child(
                                 view()
                                     .w_full()
-                                    .items_center()
-                                    .py(px(12.0))
-                                    .rounded(px(10.0))
-                                    .bg(color_from_rgb(0x0F766E))
-                                    .on_press(move || imp())
+                                    .flex_row()
+                                    .gap(px(6.0))
                                     .child(
-                                        text("📥 Importar PPT / PDF / Word (AirDrop / Archivos)")
-                                            .text_size(px(14.0))
-                                            .text_color(color_from_rgb(0xFFFFFF)),
+                                        view()
+                                            .flex_1()
+                                            .items_center()
+                                            .py(px(12.0))
+                                            .rounded(px(10.0))
+                                            .bg(color_from_rgb(0x0F766E))
+                                            .on_press(move || imp())
+                                            .child(
+                                                text("📥 PPT / PDF / Img")
+                                                    .text_size(px(13.0))
+                                                    .text_color(color_from_rgb(0xFFFFFF)),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .px(px(14.0))
+                                            .items_center()
+                                            .py(px(12.0))
+                                            .rounded(px(10.0))
+                                            .bg(color_from_rgb(0x1D4ED8))
+                                            .on_press(move || app_img())
+                                            .child(
+                                                text("🖼 + Imagen")
+                                                    .text_size(px(13.0))
+                                                    .text_color(color_from_rgb(0xFFFFFF)),
+                                            ),
                                     ),
                             )
                             .child(scroll().flex_1().w_full().child(list))
@@ -1402,6 +1476,7 @@ pub fn App() -> impl IntoElement {
         let run_search_cb = run_search.clone();
         let toggle_mic_cb = toggle_mic.clone();
         let import_doc_cb = import_doc.clone();
+        let append_img_cb = append_images.clone();
         let project_btn_cb = run_project_query.clone();
         let project_submit_cb = run_project_query.clone();
         let cycle_ver_cb = cycle_version.clone();
@@ -1501,7 +1576,8 @@ pub fn App() -> impl IntoElement {
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .child(action_pill("📂 Importar PPT/PDF/Word", 0x1E293B, import_doc_cb))
+                            .child(action_pill("📂 PPT/PDF/Img", 0x1E293B, import_doc_cb))
+                            .child(action_pill("🖼 + Imagen", 0x1D4ED8, append_img_cb))
                             .child(
                                 view()
                                     .px(px(10.0))

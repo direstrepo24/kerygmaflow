@@ -40,6 +40,135 @@ struct RawSlide {
     image_abs_path: Option<PathBuf>,
 }
 
+/// Imports one or more image files (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.gif`) into a `Sermon`
+/// with full-screen `SceneMedia::ImageAsset` slides (and optional macOS Apple Vision OCR).
+pub fn import_image_files_to_sermon(
+    paths: &[PathBuf],
+    bible: &BibleStore,
+    assets_root: Option<&Path>,
+) -> Result<Sermon, ImportError> {
+    if paths.is_empty() {
+        return Err(ImportError::EmptyDocument);
+    }
+    let first_title = paths[0]
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Imágenes")
+        .replace(['_', '-'], " ");
+    let slug = sanitize_slug(&first_title);
+    let mut raw_slides = extract_image_slides(paths, &slug, assets_root)?;
+
+    let ocr_targets: Vec<PathBuf> = raw_slides
+        .iter()
+        .filter_map(|s| s.image_abs_path.clone())
+        .collect();
+    if !ocr_targets.is_empty() {
+        let ocr_map = run_apple_vision_ocr(&ocr_targets);
+        for slide in &mut raw_slides {
+            if let Some(ref abs) = slide.image_abs_path {
+                let key = abs.to_string_lossy().to_string();
+                if let Some(ocr_text) = ocr_map.get(&key) {
+                    let lines: Vec<&str> = ocr_text
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    if !lines.is_empty() {
+                        slide.title = lines[0].to_string();
+                        slide.body = lines[1..].join(" ");
+                    }
+                }
+            }
+        }
+    }
+
+    let mut scenes = Vec::with_capacity(raw_slides.len());
+    for (idx, slide) in raw_slides.into_iter().enumerate() {
+        let combined = format!("{} {}", slide.title, slide.body);
+        let parsed = parse_spanish_reference(&combined)
+            .and_then(|pr| bible.resolve_reference(&pr).ok());
+        let mut scene_cues = Vec::new();
+        if let Some((start_id, end_id)) = parsed {
+            scene_cues.push(Cue {
+                id: (idx as u32) * 10 + 1,
+                kind: CueKind::ScriptureRef { start_id, end_id },
+                min_confidence: 0.70,
+            });
+        }
+        let media = match slide.image_asset_key {
+            Some(asset_key) => SceneMedia::ImageAsset {
+                asset_key,
+                vignette: 0.0,
+            },
+            None => SceneMedia::TitleCard {
+                title: slide.title.clone(),
+                subtitle: None,
+            },
+        };
+        scenes.push(Scene {
+            index: idx as u32,
+            title: slide.title,
+            media,
+            cues: scene_cues,
+        });
+    }
+
+    Ok(Sermon {
+        id: format!("img-{}", slug),
+        title: if paths.len() == 1 {
+            first_title
+        } else {
+            format!("Imágenes ({})", paths.len())
+        },
+        speaker: "Predicador".to_string(),
+        scenes,
+        default_theme: ThemeConfig::for_template(TemplateId::CinematicStory),
+    })
+}
+
+fn extract_image_slides(
+    paths: &[PathBuf],
+    slug: &str,
+    assets_root: Option<&Path>,
+) -> Result<Vec<RawSlide>, ImportError> {
+    let mut slides = Vec::with_capacity(paths.len());
+    let dest_dir = assets_root.map(|r| r.join(slug));
+    if let Some(ref d) = dest_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+    for (idx, src) in paths.iter().enumerate() {
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "png".to_string());
+        let stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Imagen")
+            .replace(['_', '-'], " ");
+        let file_name = format!("img_{}_{}.{}", idx + 1, sanitize_slug(&stem), ext);
+        let (asset_key, abs_path) = if let Some(ref d) = dest_dir {
+            let dest = d.join(&file_name);
+            std::fs::copy(src, &dest)?;
+            (Some(format!("{slug}/{file_name}")), Some(dest))
+        } else {
+            (None, Some(src.clone()))
+        };
+        slides.push(RawSlide {
+            title: if stem.trim().is_empty() {
+                format!("Imagen {}", idx + 1)
+            } else {
+                stem
+            },
+            body: String::new(),
+            image_asset_key: asset_key,
+            image_abs_path: abs_path,
+        });
+    }
+    Ok(slides)
+}
+
 /// Convenience wrapper importing a document without extracting slide images.
 pub fn import_document_to_sermon(
     path: impl AsRef<Path>,
@@ -75,6 +204,9 @@ pub fn import_document_with_assets(
         "docx" => extract_docx_sections(path)?,
         "pdf" => extract_pdf_pages(path, &slug, assets_root)?,
         "md" | "txt" => extract_markdown_sections(path)?,
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => {
+            extract_image_slides(&[path.to_path_buf()], &slug, assets_root)?
+        }
         other => return Err(ImportError::UnsupportedFormat(other.to_string())),
     };
 
@@ -630,6 +762,38 @@ fn extract_pdf_pages(
             if !slides.is_empty() {
                 return Ok(slides);
             }
+        }
+    }
+
+    // Cross-platform pure-Rust PDF text extraction via `lopdf` (works on Windows, iOS, Linux, macOS!)
+    if let Ok(doc) = lopdf::Document::load(path) {
+        let pages = doc.get_pages();
+        let mut slides = Vec::new();
+        for (page_num, _page_id) in pages {
+            let text = doc.extract_text(&[page_num]).unwrap_or_default();
+            let lines: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if lines.is_empty() {
+                continue;
+            }
+            let title = lines[0].to_string();
+            let body = lines[1..].join(" ");
+            slides.push(RawSlide {
+                title: if title.is_empty() {
+                    format!("Página {page_num}")
+                } else {
+                    title
+                },
+                body,
+                image_asset_key: None,
+                image_abs_path: None,
+            });
+        }
+        if !slides.is_empty() {
+            return Ok(slides);
         }
     }
 

@@ -8,6 +8,7 @@ kf-domain.workspace = true
 kf-bible.workspace = true
 serde_json.workspace = true
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+lopdf = { version = "0.34", default-features = false, features = ["nom_parser"] }
 thiserror.workspace = true
 
 [dev-dependencies]
