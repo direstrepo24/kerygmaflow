@@ -182,6 +182,7 @@ fn native(registry: &mut Registry) {
 /// and inside the dedicated native `Stage` window (or Tablet emulation window).
 #[derive(Clone, Debug, PartialEq)]
 struct SelectedOriginalStudy {
+    spanish: String,
     entry: OriginalWordEntry,
     morph: Option<String>,
 }
@@ -271,10 +272,17 @@ fn render_stage_surface(
                                 .bg(color_from_rgb(0x1E293B))
                                 .gap(px(4.0))
                                 .child(
-                                    text(format!(
-                                        "{} · {} ({}) [{}]",
-                                        e.language, e.original, e.transliteration, e.strong
-                                    ))
+                                    text(if study.spanish != e.original && !study.spanish.is_empty() {
+                                        format!(
+                                            "«{}»  →  {}  ({}) [{}]",
+                                            study.spanish, e.original, e.transliteration, e.strong
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} · {} ({}) [{}]",
+                                            e.language, e.original, e.transliteration, e.strong
+                                        )
+                                    })
                                     .text_size(px(if is_preview { 12.0 } else { 26.0 } * scale))
                                     .text_color(color_from_rgb(accent)),
                                 )
@@ -1174,8 +1182,10 @@ pub fn App() -> impl IntoElement {
                     .child(
                         view()
                             .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
                             .flex_col()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .child(
                                 view()
                                     .flex_row()
@@ -1281,6 +1291,7 @@ pub fn App() -> impl IntoElement {
                             .child(
                                 view()
                                     .flex_1()
+                                    .min_h(px(180.0))
                                     .rounded(px(10.0))
                                     .overflow_hidden()
                                     .child(render_stage_surface(
@@ -1329,9 +1340,10 @@ pub fn App() -> impl IntoElement {
                                     for tok in &toks {
                                         let is_sel = selected_study.get().is_some_and(|s| {
                                             s.entry.strong == tok.strong
-                                                && s.entry.original == tok.original
+                                                && s.spanish == tok.spanish
                                         });
                                         let dir = cache_dir_click.clone();
+                                        let sp_label = tok.spanish.clone();
                                         let strong_code = tok.strong.clone();
                                         let orig_word = tok.original.clone();
                                         let lang = tok.language.to_owned();
@@ -1351,6 +1363,7 @@ pub fn App() -> impl IntoElement {
                                                 })
                                                 .on_press(move || {
                                                     let d = dir.clone();
+                                                    let sp = sp_label.clone();
                                                     let sc = strong_code.clone();
                                                     let ow = orig_word.clone();
                                                     let lg = lang.clone();
@@ -1363,6 +1376,7 @@ pub fn App() -> impl IntoElement {
                                                         if let Ok(e) = entry {
                                                             selected_study.set(Some(
                                                                 SelectedOriginalStudy {
+                                                                    spanish: sp,
                                                                     entry: e,
                                                                     morph: mp,
                                                                 },
@@ -1371,21 +1385,21 @@ pub fn App() -> impl IntoElement {
                                                     });
                                                 })
                                                 .child(
-                                                    text(tok.original.clone())
-                                                        .text_size(px(14.0))
+                                                    text(tok.spanish.clone())
+                                                        .text_size(px(13.0))
                                                         .text_color(if is_sel {
                                                             color_from_rgb(0x0B0E14)
                                                         } else {
-                                                            color_from_rgb(0xFBBF24)
+                                                            color_from_rgb(0xF8FAFC)
                                                         }),
                                                 )
                                                 .child(
-                                                    text(tok.strong.clone())
+                                                    text(format!("{} · {}", tok.original, tok.strong))
                                                         .text_size(px(10.0))
                                                         .text_color(if is_sel {
                                                             color_from_rgb(0x0B0E14)
                                                         } else {
-                                                            color_from_rgb(0xCBD5E1)
+                                                            color_from_rgb(0xFBBF24)
                                                         }),
                                                 ),
                                         );
@@ -1393,22 +1407,27 @@ pub fn App() -> impl IntoElement {
                                 }
 
                                 let header_label = if toks.first().map(|t| t.language) == Some("Hebreo") {
-                                    "🔍 Hebreo Original + Strong (clic en cualquier palabra para ver y proyectar):"
+                                    "🔍 Palabras del versículo (clic en español → Hebreo + Strong):"
                                 } else {
-                                    "🔍 Griego Original + Strong (clic en cualquier palabra para ver y proyectar):"
+                                    "🔍 Palabras del versículo (clic en español → Griego + Strong):"
                                 };
 
                                 let mut box_col = view()
+                                    .w_full()
+                                    .min_w(px(0.0))
                                     .flex_col()
-                                    .gap(px(6.0))
-                                    .p(px(8.0))
+                                    .gap(px(5.0))
+                                    .p(px(7.0))
                                     .rounded(px(8.0))
                                     .bg(color_from_rgb(0x161B22))
                                     .child(
                                         view()
+                                            .w_full()
+                                            .min_w(px(0.0))
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
+                                            .gap(px(8.0))
                                             .child(
                                                 text(header_label)
                                                     .text_size(px(11.0))
@@ -1418,7 +1437,13 @@ pub fn App() -> impl IntoElement {
                                                 let _ = open_url(url_btn.clone());
                                             })),
                                     )
-                                    .child(scroll().horizontal().child(chips));
+                                    .child(
+                                        scroll()
+                                            .horizontal()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .child(chips),
+                                    );
 
                                 if let Some(study) = selected_study.get() {
                                     let e = &study.entry;
@@ -1427,21 +1452,37 @@ pub fn App() -> impl IntoElement {
                                         .as_ref()
                                         .map(|m| format!(" · {m}"))
                                         .unwrap_or_default();
+                                    let title_str = if study.spanish != e.original
+                                        && !study.spanish.is_empty()
+                                    {
+                                        format!(
+                                            "«{}»  →  {}  ·  {} ({})  [{}]{}",
+                                            study.spanish,
+                                            e.original,
+                                            e.transliteration,
+                                            e.language,
+                                            e.strong,
+                                            morph_tag
+                                        )
+                                    } else {
+                                        format!(
+                                            "{}  ·  {} ({})  [{}]{}",
+                                            e.original,
+                                            e.transliteration,
+                                            e.language,
+                                            e.strong,
+                                            morph_tag
+                                        )
+                                    };
                                     let left_info = view()
                                         .flex_1()
+                                        .min_w(px(0.0))
                                         .flex_col()
                                         .gap(px(2.0))
                                         .child(
-                                            text(format!(
-                                                "{}  ·  {} ({})  [{}]{}",
-                                                e.original,
-                                                e.transliteration,
-                                                e.language,
-                                                e.strong,
-                                                morph_tag
-                                            ))
-                                            .text_size(px(17.0))
-                                            .text_color(color_from_rgb(0xFBBF24)),
+                                            text(title_str)
+                                                .text_size(px(15.0))
+                                                .text_color(color_from_rgb(0xFBBF24)),
                                         )
                                         .child(
                                             text(e.meaning.clone())
