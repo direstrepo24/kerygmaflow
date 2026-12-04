@@ -64,6 +64,7 @@ pub struct KerygmaSession {
     stage_server: Arc<Mutex<Option<StageServerHandle>>>,
     llm_router: Arc<Mutex<Option<GemmaRouterHandle>>>,
     manuscript_sections: Arc<RwLock<Vec<String>>>,
+    rolling_speech: Arc<Mutex<Vec<(u64, String)>>>,
     last_auto_llm_ms: Arc<Mutex<u64>>,
     highlighted_words: Arc<Mutex<Vec<u16>>>,
     original_study: Arc<Mutex<Option<StageOriginalStudyDto>>>,
@@ -122,6 +123,7 @@ impl KerygmaSession {
             stage_server: Arc::new(Mutex::new(None)),
             llm_router: Arc::new(Mutex::new(None)),
             manuscript_sections: Arc::new(RwLock::new(Vec::new())),
+            rolling_speech: Arc::new(Mutex::new(Vec::new())),
             last_auto_llm_ms: Arc::new(Mutex::new(0)),
             highlighted_words: Arc::new(Mutex::new(Vec::new())),
             original_study: Arc::new(Mutex::new(None)),
@@ -246,6 +248,7 @@ impl KerygmaSession {
         let server_arc = Arc::clone(&self.stage_server);
         let llm_arc = Arc::clone(&self.llm_router);
         let notes_arc = Arc::clone(&self.manuscript_sections);
+        let rolling_arc = Arc::clone(&self.rolling_speech);
         let last_llm_arc = Arc::clone(&self.last_auto_llm_ms);
         let hl_arc = Arc::clone(&self.highlighted_words);
         let started_at = self.started_at;
@@ -257,6 +260,7 @@ impl KerygmaSession {
                 &engine_arc,
                 &llm_arc,
                 &notes_arc,
+                &rolling_arc,
                 &last_llm_arc,
                 &hl_arc,
                 &server_arc,
@@ -496,6 +500,7 @@ impl KerygmaSession {
             &self.engine,
             &self.llm_router,
             &self.manuscript_sections,
+            &self.rolling_speech,
             &self.last_auto_llm_ms,
             &self.highlighted_words,
             &self.stage_server,
@@ -832,23 +837,68 @@ impl KerygmaSession {
             }
         }
 
-        let scene_count = {
+        let slide_token_sets: Vec<Vec<String>> = {
             let mut eng = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
             eng.add_to_sermon_scope(discovered_verses);
-            eng.sermon().scenes.len().max(1)
+            eng.sermon()
+                .scenes
+                .iter()
+                .map(|sc| {
+                    let mut text = sc.title.clone();
+                    for c in &sc.cues {
+                        match &c.kind {
+                            CueKind::KeywordSequence(kws) => {
+                                text.push(' ');
+                                text.push_str(&kws.join(" "));
+                            }
+                            CueKind::TriggerPhrase(p) => {
+                                text.push(' ');
+                                text.push_str(p);
+                            }
+                            _ => {}
+                        }
+                    }
+                    kf_bible::normalize::tokenize_spanish(&text)
+                })
+                .collect()
         };
+        let scene_count = slide_token_sets.len().max(1);
 
-        // Distribute manuscript paragraphs sequentially across the presentation slides
+        // Monotonic semantic alignment: link each manuscript paragraph to the best-matching
+        // slide (by shared distinctive tokens + smooth monotonic positional prior).
         let mut sections = vec![String::new(); scene_count];
         let total_p = paragraphs.len();
+        let mut cur_slide: usize = 0;
         for (i, para) in paragraphs.iter().enumerate() {
-            let bucket = (i * scene_count) / total_p;
-            let slot = &mut sections[bucket.min(scene_count - 1)];
+            let expected = (i * scene_count) / total_p;
+            let p_toks = kf_bible::normalize::tokenize_spanish(para);
+            let search_end = (cur_slide + 3).min(scene_count);
+            let mut best_s = cur_slide.max(expected.saturating_sub(1)).min(scene_count - 1);
+            let mut best_score: f32 = -1.0;
+            for (s_idx, s_toks) in slide_token_sets
+                .iter()
+                .enumerate()
+                .take(search_end)
+                .skip(cur_slide)
+            {
+                let overlap = p_toks
+                    .iter()
+                    .filter(|t| t.len() >= 4 && s_toks.iter().any(|st| st == *t))
+                    .count() as f32;
+                let dist_penalty = (s_idx as f32 - expected as f32).abs() * 0.35;
+                let score = overlap * 2.0 - dist_penalty;
+                if score > best_score {
+                    best_score = score;
+                    best_s = s_idx;
+                }
+            }
+            cur_slide = best_s;
+            let slot = &mut sections[cur_slide];
             if !slot.is_empty() {
                 slot.push_str(" | ");
             }
-            if slot.chars().count() < 260 {
-                let take_n = 260usize.saturating_sub(slot.chars().count());
+            if slot.chars().count() < 280 {
+                let take_n = 280usize.saturating_sub(slot.chars().count());
                 let chunk: String = para.chars().take(take_n).collect();
                 slot.push_str(&chunk);
             }
@@ -858,6 +908,14 @@ impl KerygmaSession {
             *guard = sections;
         }
         Ok(total_p as u32)
+    }
+
+    /// Returns the manuscript note excerpt aligned to each slide index (empty if no notes loaded).
+    pub fn get_scene_notes(&self) -> Vec<String> {
+        self.manuscript_sections
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Appends one or more image slides (`.png`, `.jpg`, `.jpeg`, `.webp`) to the active sermon
@@ -1083,6 +1141,7 @@ impl KerygmaSession {
             &self.engine,
             &self.llm_router,
             &self.manuscript_sections,
+            &self.rolling_speech,
             &self.last_auto_llm_ms,
             &self.highlighted_words,
             &self.stage_server,
@@ -1103,12 +1162,36 @@ fn clean_verse_text(raw: &str) -> String {
         .to_string()
 }
 
+fn has_biblical_intent_cue(norm_text: &str) -> bool {
+    const CUES: &[&str] = &[
+        "la escritura dice",
+        "la escritura nos dice",
+        "en la escritura dice",
+        "la palabra de dios dice",
+        "la palabra de dios nos dice",
+        "la palabra dice",
+        "la biblia dice",
+        "la biblia nos dice",
+        "la biblia nos ensena",
+        "escrito esta",
+        "esta escrito",
+        "como dice el senor",
+        "como dice la palabra",
+        "como dice pablo",
+        "dice el apostol",
+        "recordemos lo que dice",
+        "recordemos cuando",
+    ];
+    CUES.iter().any(|c| norm_text.contains(c))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_transcript_with_graph_rag(
     bible_lock: &Arc<RwLock<Arc<BibleStore>>>,
     engine_arc: &Arc<Mutex<KerygmaEngine<Arc<BibleStore>>>>,
     llm_arc: &Arc<Mutex<Option<GemmaRouterHandle>>>,
     notes_arc: &Arc<RwLock<Vec<String>>>,
+    rolling_arc: &Arc<Mutex<Vec<(u64, String)>>>,
     last_auto_llm_ms: &Arc<Mutex<u64>>,
     hl_arc: &Arc<Mutex<Vec<u16>>>,
     server_arc: &Arc<Mutex<Option<StageServerHandle>>>,
@@ -1116,19 +1199,37 @@ fn process_transcript_with_graph_rag(
     confidence: f32,
     ts_ms: u64,
 ) -> Option<DecisionTrace> {
+    // 0. Maintain 8-second rolling speech buffer so pauses after "la Escritura dice..."
+    //    never lose the biblical intent cue or split a paraphrased verse in half.
+    let rolling_utterance = {
+        let mut buf = rolling_arc.lock().ok()?;
+        let cutoff = ts_ms.saturating_sub(8_000);
+        buf.retain(|(t, _)| *t >= cutoff);
+        let cleaned = transcript.trim();
+        if !cleaned.is_empty() {
+            buf.push((ts_ms, cleaned.to_string()));
+        }
+        buf.iter()
+            .map(|(_, s)| s.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
     // 1. Fast path (< 2ms pure Rust)
     let (fast_trace, rag_ctx_opt) = {
         let bible = bible_lock.read().ok()?;
         let mut eng = engine_arc.lock().ok()?;
         let tr = eng.ingest_transcript(transcript, confidence, ts_ms);
         if tr.reason != kf_domain::DecisionReason::NoMatch {
+            if let Ok(mut buf) = rolling_arc.lock() {
+                buf.clear();
+            }
             sync_highlights_and_broadcast(&bible, &eng, &tr, hl_arc, server_arc);
             return Some(tr);
         }
 
-        // Only invoke Gemma 3 1B Graph-RAG when not frozen, utterance has >= 3 words,
-        // and it is NOT a bare intro connector waiting for the next speech chunk
-        // (e.g. "la palabra de Dios nos dice" by itself must wait for the verse clause!).
+        // If this chunk is ONLY a bare intro connector ("la Escritura dice"), keep it in
+        // `rolling_speech` and wait for the following clause (which arrives 0.3–2s later!).
         let norm_t = kf_bible::normalize_spanish(transcript);
         let is_bare_connector = matches!(
             norm_t.as_str(),
@@ -1145,10 +1246,18 @@ fn process_transcript_with_graph_rag(
                 | "la biblia nos ensena"
                 | "escrito esta"
                 | "esta escrito"
+                | "como dice el senor"
+                | "como dice la palabra"
         );
-        if eng.is_frozen() || is_bare_connector || transcript.split_whitespace().count() < 3 {
+        if eng.is_frozen()
+            || is_bare_connector
+            || rolling_utterance.split_whitespace().count() < 3
+        {
             return Some(tr);
         }
+
+        let norm_rolling = kf_bible::normalize_spanish(&rolling_utterance);
+        let has_biblical_intent = has_biblical_intent_cue(&norm_rolling);
 
         let cur_idx = eng.current_scene() as usize;
         let current_slide_title = eng
@@ -1177,16 +1286,19 @@ fn process_transcript_with_graph_rag(
             .active_passage()
             .map(|(s, e)| format_range_label(&bible, s, e));
 
-        // Retrieve high-signal Graph-RAG candidates (sermon CSR subgraph first, then global FST TF-IDF)
-        let tokens = kf_bible::normalize::tokenize_spanish(transcript);
+        // Retrieve Top-5 high-signal Graph-RAG candidates over the full 8-second rolling window
+        // (sermon CSR subgraph first, then full RVR1960 FST TF-IDF).
+        let effective_clause =
+            kf_engine::extract_intent_clause(&norm_rolling).unwrap_or(&norm_rolling);
+        let tokens = kf_bible::normalize::tokenize_spanish(effective_clause);
         let scope = eng.sermon_scope();
         let mut top_ids = if !scope.is_empty() {
-            bible.retrieve_top_candidates_in_scope(&tokens, Some(scope), 3)
+            bible.retrieve_top_candidates_in_scope(&tokens, Some(scope), 5)
         } else {
             Vec::new()
         };
-        if top_ids.len() < 3 {
-            for cand in bible.retrieve_top_candidates_in_scope(&tokens, None, 3) {
+        if top_ids.len() < 5 {
+            for cand in bible.retrieve_top_candidates_in_scope(&tokens, None, 5) {
                 if !top_ids.iter().any(|(vid, _, _)| *vid == cand.0) {
                     top_ids.push(cand);
                 }
@@ -1194,12 +1306,12 @@ fn process_transcript_with_graph_rag(
         }
         let candidate_verses: Vec<String> = top_ids
             .into_iter()
-            .take(3)
+            .take(5)
             .filter_map(|(vid, _, _)| {
                 let v = bible.verse(vid)?;
                 let label = format_range_label(&bible, vid, vid);
                 let text = clean_verse_text(v.text.as_str());
-                let short: String = text.chars().take(90).collect();
+                let short: String = text.chars().take(100).collect();
                 Some(format!("{label}: {short}"))
             })
             .collect();
@@ -1216,13 +1328,14 @@ fn process_transcript_with_graph_rag(
         (
             tr,
             Some(GraphRagContext {
-                utterance: transcript.to_string(),
+                utterance: rolling_utterance.clone(),
                 current_slide_title,
                 next_slide_title,
                 next_slide_keywords,
                 current_notes_excerpt,
                 next_notes_excerpt,
                 active_passage_ref,
+                has_biblical_intent,
                 candidate_verses,
             }),
         )
@@ -1305,6 +1418,9 @@ fn process_transcript_with_graph_rag(
 
     if let Some(tr) = routed_trace {
         if !tr.deltas.is_empty() {
+            if let Ok(mut buf) = rolling_arc.lock() {
+                buf.clear();
+            }
             if let Ok(mut last) = last_auto_llm_ms.lock() {
                 *last = ts_ms;
             }
@@ -2004,11 +2120,46 @@ mod tests {
         println!("C) Explicit citation [{} ms] -> {:?} {:?}", t2.elapsed().as_millis(), cit.reason, cit.deltas);
         assert!(matches!(cit.deltas.first(), Some(FfiStageDelta::ShowPassage { .. })));
 
-        // D. Calm voice command "adelante" -> advances slide smoothly
-        let adv = session
-            .ingest_transcript("adelante".to_string(), 0.96, 20_000)
+        // D. Split biblical intent across two VAD chunks:
+        //    Chunk 1: "la Escritura dice" (bare connector held in 8s rolling buffer)
+        //    Chunk 2 (1s later): paraphrased idea -> projects Efesios 6:12!
+        let c1 = session
+            .ingest_transcript("la Escritura dice".to_string(), 0.94, 21_000)
             .unwrap();
-        println!("D) Voice 'adelante' -> scene {} -> {}", adv.scene_before, adv.scene_after);
+        assert!(c1.deltas.is_empty(), "Bare connector alone should wait for next clause");
+        let t3 = Instant::now();
+        let c2 = session
+            .ingest_transcript(
+                "que nuestra lucha no es contra sangre ni carne sino contra principados y huestes espirituales"
+                    .to_string(),
+                0.94,
+                22_000,
+            )
+            .unwrap();
+        println!(
+            "D) Split intent 'la Escritura dice' + paraphrase [{} ms] -> {:?} {:?}",
+            t3.elapsed().as_millis(),
+            c2.reason,
+            c2.deltas
+        );
+        assert!(
+            matches!(c2.deltas.first(), Some(FfiStageDelta::ShowPassage { .. })),
+            "Expected verse projection for split intent paraphrase, got {:?}",
+            c2
+        );
+
+        // E. Return to slide cleanly after finishing the verse
+        let ret = session
+            .ingest_transcript("volvamos a la diapositiva".to_string(), 0.96, 27_000)
+            .unwrap();
+        println!("E) Return to slide -> {:?} {:?}", ret.reason, ret.deltas);
+        assert!(ret.deltas.iter().any(|d| matches!(d, FfiStageDelta::ClearOverlay)));
+
+        // F. Calm voice command "adelante" -> advances slide smoothly
+        let adv = session
+            .ingest_transcript("adelante".to_string(), 0.96, 30_000)
+            .unwrap();
+        println!("F) Voice 'adelante' -> scene {} -> {}", adv.scene_before, adv.scene_after);
         assert_eq!(adv.scene_after, adv.scene_before + 1);
 
         let _ = session.stop_llm_router();

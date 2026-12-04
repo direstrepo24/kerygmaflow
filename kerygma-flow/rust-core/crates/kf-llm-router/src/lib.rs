@@ -41,6 +41,8 @@ pub struct GraphRagContext {
     /// Short excerpt from the preacher's spoken manuscript corresponding to the NEXT slide.
     pub next_notes_excerpt: Option<String>,
     pub active_passage_ref: Option<String>,
+    /// True when the rolling window includes an explicit biblical cue ("la Escritura dice", "la palabra de Dios dice").
+    pub has_biblical_intent: bool,
     /// Top candidate verses from the CSR sermon subgraph / `fst` index.
     pub candidate_verses: Vec<String>,
 }
@@ -184,15 +186,16 @@ impl GemmaRouterHandle {
         let mut prompt = String::from(concat!(
             "Eres un copiloto SERENO y preciso para predicación bíblica en vivo. Tu prioridad es NO distraer ni hacer cambios bruscos. Responde SOLO un JSON válido.\n",
             "Reglas estrictas:\n",
-            "- Si el predicador sigue desarrollando la idea actual o habla de forma conversacional, responde SIEMPRE: {\"action\":\"none\"}.\n",
-            "- Si cita explícitamente o parafrasea claramente un versículo bíblico (priorizando los candidatos verificados), responde: {\"action\":\"project_verse\",\"reference\":\"Libro Cap:Ver\"}.\n",
+            "- Si el predicador cita, parafrasea o expresa la idea de un versículo bíblico (especialmente si dice 'la Escritura dice', 'la palabra de Dios dice', 'escrito está', 'recordemos' o coincide con alguno de los candidatos verificados), responde: {\"action\":\"project_verse\",\"reference\":\"Libro Cap:Ver\"}.\n",
+            "- Si hay un versículo activo en pantalla y el predicador ya terminó de leerlo y vuelve a desarrollar la idea de la diapositiva (o dice 'volvamos', 'seguimos', 'en la diapositiva'), responde: {\"action\":\"return_to_slide\"}.\n",
             "- Si introduce claramente el tema de la SIGUIENTE diapositiva (según su título o notas del manuscrito) o pide avanzar, responde: {\"action\":\"next_slide\"}.\n",
-            "- Si pide volver a la diapositiva o quitar el versículo, responde: {\"action\":\"return_to_slide\"}.\n",
             "- Si pide ir atrás o a la diapositiva anterior, responde: {\"action\":\"prev_slide\"}.\n",
-            "- Ante la menor duda, responde {\"action\":\"none\"}.\n\n",
+            "- Si solo está conversando o desarrollando la idea actual sin citar versículo ni cambiar de tema, responde SIEMPRE: {\"action\":\"none\"}.\n\n",
             "Ejemplos:\n",
+            "Predicador: \"la Escritura dice que nuestra lucha no es contra personas sino contra huestes espirituales\" -> {\"action\":\"project_verse\",\"reference\":\"Efesios 6:12\"}\n",
             "Predicador: \"porque las armas de nuestra milicia no son carnales\" -> {\"action\":\"project_verse\",\"reference\":\"2 Corintios 10:4\"}\n",
             "Predicador: \"ahora pasemos al siguiente punto sobre la identidad\" -> {\"action\":\"next_slide\"}\n",
+            "Predicador: \"volvamos a la diapositiva para ver el siguiente detalle\" -> {\"action\":\"return_to_slide\"}\n",
             "Predicador: \"hermanos, esto es muy importante para nuestra vida diaria\" -> {\"action\":\"none\"}\n\n",
             "Contexto actual:\n"
         ));
@@ -218,11 +221,16 @@ impl GemmaRouterHandle {
             ));
         }
         if let Some(ref active_ref) = ctx.active_passage_ref {
-            prompt.push_str(&format!("- Versículo activo: {active_ref}\n"));
+            prompt.push_str(&format!(
+                "- Versículo activo en pantalla: {active_ref} (usa return_to_slide si el predicador ya volvió a explicar la diapositiva)\n"
+            ));
+        }
+        if ctx.has_biblical_intent {
+            prompt.push_str("- Señal de intención bíblica DETECTADA (el predicador anunció una cita o idea de la Escritura).\n");
         }
         if !ctx.candidate_verses.is_empty() {
-            prompt.push_str("- Candidatos verificados del grafo RVR1960 (priorízalos si coinciden con la frase):\n");
-            for cand in ctx.candidate_verses.iter().take(3) {
+            prompt.push_str("- Candidatos verificados del subgrafo del sermón / RVR1960 (elige la cita exacta si coincide con la idea):\n");
+            for cand in ctx.candidate_verses.iter().take(5) {
                 prompt.push_str(&format!("  * {cand}\n"));
             }
         }

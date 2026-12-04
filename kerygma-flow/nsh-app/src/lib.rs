@@ -505,6 +505,7 @@ pub fn App() -> impl IntoElement {
     let listening = signal(false);
     let llm_active = signal(false);
     let notes_loaded = signal(0_u32);
+    let scene_notes = signal(Vec::<String>::new());
     let live_transcript = signal(String::new());
     let versions = signal(initial_versions);
     let active_version = signal(initial_translation);
@@ -797,9 +798,10 @@ pub fn App() -> impl IntoElement {
                 match res {
                     Ok(Ok(count)) => {
                         notes_loaded.set(count);
+                        scene_notes.set(sess_bg.get_scene_notes());
                         scope_size.set(sess_bg.sermon_scope_size());
                         status_line.set(format!(
-                            "✓ Notas cargadas ({count} párrafos · {} versículos indexados)",
+                            "✓ Notas enlazadas ({count} párrafos · {} versículos indexados)",
                             sess_bg.sermon_scope_size()
                         ));
                     }
@@ -2046,6 +2048,7 @@ pub fn App() -> impl IntoElement {
                             .child(
                                 scroll().flex_1().child(dynamic(move || {
                                     let list = scenes.get();
+                                    let linked_notes = scene_notes.get();
                                     let cur = active_scene_idx.get();
                                     let sess = sess_scene.clone();
                                     let ap_sc = apply_scene.clone();
@@ -2063,37 +2066,50 @@ pub fn App() -> impl IntoElement {
                                         } else {
                                             "📝 Texto".to_owned()
                                         };
-                                        col = col.child(
-                                            view()
-                                                .flex_col()
-                                                .px(px(9.0))
-                                                .py(px(7.0))
-                                                .rounded(px(7.0))
-                                                .bg(if is_cur {
-                                                    color_from_rgb(0x1D4ED8)
-                                                } else {
-                                                    color_from_rgb(0x1F2937)
-                                                })
-                                                .on_press(move || {
-                                                    if let Ok(Some(tr)) =
-                                                        s_jump.manual_jump(id, now_ms())
-                                                    {
-                                                        ap_item(&tr.deltas);
-                                                        status_line
-                                                            .set(format!("Diapositiva #{}", id + 1));
-                                                    }
-                                                })
-                                                .child(
-                                                    text(title)
-                                                        .text_size(px(12.0))
-                                                        .text_color(color_from_rgb(0xF8FAFC)),
-                                                )
-                                                .child(
-                                                    text(kind_badge)
-                                                        .text_size(px(10.0))
-                                                        .text_color(color_from_rgb(0x94A3B8)),
-                                                ),
-                                        );
+                                        let note_preview: Option<String> = linked_notes
+                                            .get(id as usize)
+                                            .filter(|n| !n.is_empty())
+                                            .map(|n| {
+                                                let s: String = n.chars().take(68).collect();
+                                                format!("📝 {s}…")
+                                            });
+                                        let mut card = view()
+                                            .flex_col()
+                                            .px(px(9.0))
+                                            .py(px(7.0))
+                                            .rounded(px(7.0))
+                                            .bg(if is_cur {
+                                                color_from_rgb(0x1D4ED8)
+                                            } else {
+                                                color_from_rgb(0x1F2937)
+                                            })
+                                            .on_press(move || {
+                                                if let Ok(Some(tr)) =
+                                                    s_jump.manual_jump(id, now_ms())
+                                                {
+                                                    ap_item(&tr.deltas);
+                                                    status_line
+                                                        .set(format!("Diapositiva #{}", id + 1));
+                                                }
+                                            })
+                                            .child(
+                                                text(title)
+                                                    .text_size(px(12.0))
+                                                    .text_color(color_from_rgb(0xF8FAFC)),
+                                            )
+                                            .child(
+                                                text(kind_badge)
+                                                    .text_size(px(10.0))
+                                                    .text_color(color_from_rgb(0x94A3B8)),
+                                            );
+                                        if let Some(np) = note_preview {
+                                            card = card.child(
+                                                text(np)
+                                                    .text_size(px(9.5))
+                                                    .text_color(color_from_rgb(0x34D399)),
+                                            );
+                                        }
+                                        col = col.child(card);
                                     }
                                     col.into_element()
                                 })),
