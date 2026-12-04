@@ -169,6 +169,146 @@ fn extract_image_slides(
     Ok(slides)
 }
 
+/// Imports an Apple Keynote (`.key`) presentation:
+/// 1. On macOS: exports `.key` -> temporary `.pptx` via native Keynote AppleScript (preserving
+///    all slides, text, images, and Scripture RAG indexing), then feeds it to `extract_pptx_slides`.
+/// 2. Cross-platform fallback (Windows, iOS, or Mac without Keynote): reads embedded images from
+///    the `.key` ZIP archive or package bundle (`Data/*`, `preview.jpg`).
+fn extract_keynote_slides(
+    path: &Path,
+    slug: &str,
+    assets_root: Option<&Path>,
+) -> Result<Vec<RawSlide>, ImportError> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(abs_key) = std::fs::canonicalize(path) {
+            let tmp_pptx = std::env::temp_dir().join(format!("kf_keynote_{slug}.pptx"));
+            let _ = std::fs::remove_file(&tmp_pptx);
+            let script = r#"
+on run argv
+    set srcPath to item 1 of argv
+    set dstPath to item 2 of argv
+    tell application "Keynote"
+        set wasRunning to running
+        set doc to open POSIX file srcPath
+        export doc to POSIX file dstPath as Microsoft PowerPoint
+        close doc saving no
+        if not wasRunning then quit
+    end tell
+end run
+"#;
+            if let Ok(out) = Command::new("osascript")
+                .args(["-e", script, "--"])
+                .arg(&abs_key)
+                .arg(&tmp_pptx)
+                .output()
+            {
+                if out.status.success() && tmp_pptx.exists() {
+                    let res = extract_pptx_slides(&tmp_pptx, slug, assets_root);
+                    let _ = std::fs::remove_file(&tmp_pptx);
+                    if let Ok(slides) = res {
+                        if !slides.is_empty() {
+                            return Ok(slides);
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&tmp_pptx);
+        }
+    }
+
+    // Fallback: extract embedded images from `.key` package directory or ZIP archive
+    let mut extracted_paths: Vec<PathBuf> = Vec::new();
+    let dest_dir = assets_root.map(|r| r.join(slug));
+    if let Some(ref d) = dest_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+
+    if path.is_dir() {
+        let data_dir = path.join("Data");
+        if let Ok(rd) = std::fs::read_dir(&data_dir) {
+            let mut entries: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    matches!(
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .as_deref(),
+                        Some("png" | "jpg" | "jpeg" | "webp")
+                    )
+                })
+                .collect();
+            entries.sort();
+            extracted_paths.extend(entries);
+        }
+        if extracted_paths.is_empty() {
+            for cand in ["preview.jpg", "preview-web.jpg"] {
+                let p = path.join(cand);
+                if p.exists() {
+                    extracted_paths.push(p);
+                    break;
+                }
+            }
+        }
+        if !extracted_paths.is_empty() {
+            return extract_image_slides(&extracted_paths, slug, assets_root);
+        }
+    } else if let Ok(file) = File::open(path) {
+        if let Ok(mut archive) = ZipArchive::new(file) {
+            let mut media_names: Vec<String> = (0..archive.len())
+                .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+                .filter(|n| {
+                    let lower = n.to_ascii_lowercase();
+                    (lower.starts_with("data/") || lower == "preview.jpg")
+                        && (lower.ends_with(".png")
+                            || lower.ends_with(".jpg")
+                            || lower.ends_with(".jpeg")
+                            || lower.ends_with(".webp"))
+                        && !lower.contains("small")
+                })
+                .collect();
+            media_names.sort();
+
+            let mut slides = Vec::new();
+            for (idx, name) in media_names.iter().enumerate() {
+                if let Ok(mut entry) = archive.by_name(name) {
+                    let mut bytes = Vec::new();
+                    if entry.read_to_end(&mut bytes).is_ok() && !bytes.is_empty() {
+                        let ext = Path::new(name)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("jpg");
+                        let file_name = format!("key_slide_{}.{}", idx + 1, ext);
+                        let (asset_key, abs_path) = if let Some(ref d) = dest_dir {
+                            let dest = d.join(&file_name);
+                            if std::fs::write(&dest, &bytes).is_ok() {
+                                (Some(format!("{slug}/{file_name}")), Some(dest))
+                            } else {
+                                (None, None)
+                            }
+                        } else {
+                            (None, None)
+                        };
+                        slides.push(RawSlide {
+                            title: format!("Diapositiva {}", idx + 1),
+                            body: String::new(),
+                            image_asset_key: asset_key,
+                            image_abs_path: abs_path,
+                        });
+                    }
+                }
+            }
+            if !slides.is_empty() {
+                return Ok(slides);
+            }
+        }
+    }
+
+    Err(ImportError::EmptyDocument)
+}
+
 /// Convenience wrapper importing a document without extracting slide images.
 pub fn import_document_to_sermon(
     path: impl AsRef<Path>,
@@ -201,6 +341,7 @@ pub fn import_document_with_assets(
 
     let mut raw_slides = match ext.as_str() {
         "pptx" => extract_pptx_slides(path, &slug, assets_root)?,
+        "key" => extract_keynote_slides(path, &slug, assets_root)?,
         "docx" => extract_docx_sections(path)?,
         "pdf" => extract_pdf_pages(path, &slug, assets_root)?,
         "md" | "txt" => extract_markdown_sections(path)?,
