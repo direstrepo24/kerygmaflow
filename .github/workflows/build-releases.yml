@@ -106,9 +106,11 @@ jobs:
           gh release create "$TAG" \
             artifacts/KerygmaFlow-Windows-Installer/KerygmaFlow-Setup.exe \
             artifacts/KerygmaFlow-macOS-arm64/KerygmaFlow-macOS-arm64.zip \
-            --title "KerygmaFlow $TAG (Windows + macOS)" \
+            -R "${{ github.repository }}" \
+            --title "KerygmaFlow $TAG (Windows Instalador Completo + macOS)" \
             --generate-notes || \
           gh release upload "$TAG" \
             artifacts/KerygmaFlow-Windows-Installer/KerygmaFlow-Setup.exe \
             artifacts/KerygmaFlow-macOS-arm64/KerygmaFlow-macOS-arm64.zip \
+            -R "${{ github.repository }}" \
             --clobber
