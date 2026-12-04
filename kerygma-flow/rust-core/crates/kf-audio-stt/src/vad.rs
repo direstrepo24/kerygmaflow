@@ -20,11 +20,11 @@ impl Default for VadConfig {
     fn default() -> Self {
         Self {
             frame_samples: 320,
-            speech_rms_threshold: 0.015,
-            silence_hangover_frames: 20,
-            min_utterance_samples: 4_800,
+            speech_rms_threshold: 0.008,
+            silence_hangover_frames: 14,
+            min_utterance_samples: 3_840,
             max_utterance_samples: 80_000,
-            partial_emit_interval_samples: 12_800,
+            partial_emit_interval_samples: 14_400,
         }
     }
 }
@@ -40,6 +40,8 @@ pub struct EnergyVad {
     in_speech: bool,
     silent_frames: usize,
     buffer: Vec<f32>,
+    /// 200 ms pre-roll ring so initial syllables ("a-trás", "a-delante", "si-guiente") are never clipped.
+    pre_roll: std::collections::VecDeque<f32>,
     samples_since_last_partial: usize,
     last_rms: f32,
 }
@@ -51,6 +53,7 @@ impl EnergyVad {
             in_speech: false,
             silent_frames: 0,
             buffer: Vec::with_capacity(cfg.max_utterance_samples),
+            pre_roll: std::collections::VecDeque::with_capacity(3_200),
             samples_since_last_partial: 0,
             last_rms: 0.0,
         }
@@ -62,6 +65,7 @@ impl EnergyVad {
 
     /// Feeds 16 kHz mono samples and returns any ready speech segments (partial or final).
     pub fn push_samples(&mut self, samples: &[f32]) -> Vec<VadSegment> {
+        const PRE_ROLL_MAX: usize = 3_200; // 200 ms at 16 kHz
         let mut emitted = Vec::new();
         for frame in samples.chunks(self.cfg.frame_samples) {
             if frame.is_empty() {
@@ -72,7 +76,12 @@ impl EnergyVad {
             let is_voice = rms >= self.cfg.speech_rms_threshold;
 
             if is_voice {
-                self.in_speech = true;
+                if !self.in_speech {
+                    self.in_speech = true;
+                    // Prepend 200ms pre-roll so the attack of short commands is preserved
+                    self.buffer.extend(self.pre_roll.iter().copied());
+                    self.pre_roll.clear();
+                }
                 self.silent_frames = 0;
                 self.buffer.extend_from_slice(frame);
                 self.samples_since_last_partial += frame.len();
@@ -110,6 +119,14 @@ impl EnergyVad {
                     self.in_speech = false;
                     self.silent_frames = 0;
                     self.samples_since_last_partial = 0;
+                }
+            } else {
+                // Keep rolling 200ms pre-roll while idle
+                for &s in frame {
+                    if self.pre_roll.len() >= PRE_ROLL_MAX {
+                        self.pre_roll.pop_front();
+                    }
+                    self.pre_roll.push_back(s);
                 }
             }
         }

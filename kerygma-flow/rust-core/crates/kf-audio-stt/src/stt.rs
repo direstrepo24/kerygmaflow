@@ -100,7 +100,7 @@ impl SttEngine for WhisperStt {
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
         params.set_initial_prompt(
-            "La Biblia, la Escritura dice, la palabra de Dios es viva y eficaz, amó Dios al mundo, escrito está, espíritu, alma y cuerpo, a continuación, siguiente imagen, siguiente diapositiva, volvamos a la imagen, Génesis, Salmos, Isaías, Mateo, Juan, Romanos, Corintios, Efesios, Filipenses, Tesalonicenses, Hebreos, Apocalipsis.",
+            "Adelante, siguiente, atrás, anterior, diapositiva siguiente, diapositiva anterior, volver a la diapositiva, siguiente imagen, imagen anterior, a continuación. La Biblia, la Escritura dice, escrito está, Génesis, Salmos, Isaías, Mateo, Juan, Romanos, Corintios, Efesios, Filipenses, Tesalonicenses, Hebreos, Apocalipsis.",
         );
 
         state
@@ -141,5 +141,8 @@ fn is_whisper_artifact(s: &str) -> bool {
     (s.starts_with('[') && s.ends_with(']'))
         || (s.starts_with('(') && s.ends_with(')'))
         || lower == "gracias."
-        || lower == "subtítulos realizados por la comunidad de amara.org"
+        || lower == "¡gracias!"
+        || lower == "gracias"
+        || lower == "..."
+        || lower.contains("subtítulos realizados")
 }

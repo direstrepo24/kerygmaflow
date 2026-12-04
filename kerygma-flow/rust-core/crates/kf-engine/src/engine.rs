@@ -58,6 +58,8 @@ pub struct KerygmaEngine<B: Borrow<BibleStore>> {
     sermon_scope: BTreeSet<u32>,
     /// Rolling 4-second window of recent transcript chunks so brief pauses don't split references.
     recent_chunks: Vec<(u64, String)>,
+    /// Cooldown timestamp preventing partial+final VAD chunks from firing a voice command twice.
+    last_nav_cmd_ms: Option<u64>,
     traces: Vec<DecisionTrace>,
 }
 
@@ -85,6 +87,7 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
             aligner,
             sermon_scope,
             recent_chunks: Vec::new(),
+            last_nav_cmd_ms: None,
             traces: Vec::new(),
         }
     }
@@ -242,9 +245,22 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
             .or_else(|| parse_spanish_reference(&rolling_text))
             .and_then(|pr| self.bible.borrow().resolve_reference(&pr).ok());
 
-        // 0. Explicit preacher voice navigation commands ("sigamos", "continuemos en la siguiente",
-        //    "volvamos a la diapositiva", "diapositiva anterior").
+        // 0. Explicit preacher voice navigation commands ("adelante", "siguiente", "atrás",
+        //    "diapositiva anterior", "diapositiva siguiente", "volvamos a la diapositiva").
+        //    Uses a 1,400 ms cooldown so streaming partial + final VAD chunks never double-jump.
         if let Some(nav_cmd) = detect_voice_nav_command(&norm) {
+            const NAV_COOLDOWN_MS: u64 = 1_400;
+            if let Some(last) = self.last_nav_cmd_ms {
+                if timestamp_ms.saturating_sub(last) < NAV_COOLDOWN_MS {
+                    return self.record(
+                        timestamp_ms,
+                        scene_before,
+                        DecisionReason::NoMatch,
+                        Vec::new(),
+                    );
+                }
+            }
+            self.last_nav_cmd_ms = Some(timestamp_ms);
             self.recent_chunks.clear();
             self.pending = None;
             match nav_cmd {
@@ -796,41 +812,19 @@ enum VoiceNavCommand {
     ReturnToSlide,
 }
 
-/// Detects explicit Spanish voice navigation commands to return to or advance the slide deck.
+/// Helper checking whole-word presence in a whitespace-separated normalized Spanish string.
+fn contains_word(norm_text: &str, word: &str) -> bool {
+    norm_text.split_whitespace().any(|w| w == word)
+}
+
+/// Detects explicit Spanish voice navigation commands to return to, advance, or rewind the slide deck.
+/// Handles common Whisper Spanish transcriptions (including "dispositiva" for "diapositiva").
 fn detect_voice_nav_command(norm_text: &str) -> Option<VoiceNavCommand> {
-    const NEXT_CMDS: &[&str] = &[
-        "miremos la siguiente imagen",
-        "miremos la siguiente diapositiva",
-        "veamos la siguiente imagen",
-        "veamos la siguiente diapositiva",
-        "pasemos a la siguiente imagen",
-        "pasemos a la siguiente diapositiva",
-        "en la siguiente diapositiva",
-        "en la siguiente imagen",
-        "continuemos en la siguiente",
-        "pasemos a la siguiente",
-        "siguiente diapositiva",
-        "la siguiente imagen",
-        "siguiente imagen",
-        "siguiente lamina",
-        "siguiente slide",
-        "a continuacion",
-        "continuemos",
-        "avancemos",
-        "siguiente",
-        "sigamos",
-    ];
-    const PREV_CMDS: &[&str] = &[
-        "miremos la imagen anterior",
-        "diapositiva anterior",
-        "imagen anterior",
-        "lamina anterior",
-        "regresemos a la anterior",
-        "volver a la anterior",
-    ];
     const RETURN_CMDS: &[&str] = &[
         "volvamos a la diapositiva",
         "volver a la diapositiva",
+        "volvamos a la dispositiva",
+        "volver a la dispositiva",
         "regresa a la diapositiva",
         "volvamos a la presentacion",
         "volver a la presentacion",
@@ -845,14 +839,84 @@ fn detect_voice_nav_command(norm_text: &str) -> Option<VoiceNavCommand> {
         "quita el versiculo",
         "quitar versiculo",
     ];
+    const PREV_PHRASES: &[&str] = &[
+        "miremos la imagen anterior",
+        "diapositiva anterior",
+        "dispositiva anterior",
+        "anterior diapositiva",
+        "anterior dispositiva",
+        "imagen anterior",
+        "lamina anterior",
+        "slide anterior",
+        "la anterior",
+        "regresemos a la anterior",
+        "volver a la anterior",
+        "volver atras",
+        "regresar atras",
+        "hacia atras",
+        "para atras",
+        "dar atras",
+        "ir atras",
+    ];
+    const PREV_WORDS: &[&str] = &[
+        "atras",
+        "anterior",
+        "retroceder",
+        "retrocede",
+        "retrocedamos",
+        "devolver",
+        "devuelvete",
+    ];
+    const NEXT_PHRASES: &[&str] = &[
+        "miremos la siguiente imagen",
+        "miremos la siguiente diapositiva",
+        "veamos la siguiente imagen",
+        "veamos la siguiente diapositiva",
+        "pasemos a la siguiente imagen",
+        "pasemos a la siguiente diapositiva",
+        "pasa a la siguiente diapositiva",
+        "en la siguiente diapositiva",
+        "en la siguiente imagen",
+        "continuemos en la siguiente",
+        "pasemos a la siguiente",
+        "pasa a la siguiente",
+        "diapositiva siguiente",
+        "siguiente diapositiva",
+        "dispositiva siguiente",
+        "siguiente dispositiva",
+        "la siguiente diapositiva",
+        "la siguiente dispositiva",
+        "la siguiente imagen",
+        "imagen siguiente",
+        "siguiente imagen",
+        "siguiente lamina",
+        "lamina siguiente",
+        "siguiente slide",
+        "slide siguiente",
+        "la siguiente",
+        "a continuacion",
+    ];
+    const NEXT_WORDS: &[&str] = &[
+        "adelante",
+        "siguiente",
+        "continuemos",
+        "avancemos",
+        "avanza",
+        "avanzar",
+        "sigamos",
+    ];
 
     if RETURN_CMDS.iter().any(|c| norm_text.contains(c)) {
         return Some(VoiceNavCommand::ReturnToSlide);
     }
-    if PREV_CMDS.iter().any(|c| norm_text.contains(c)) {
+    if PREV_PHRASES.iter().any(|c| norm_text.contains(c))
+        || PREV_WORDS.iter().any(|w| contains_word(norm_text, w))
+    {
         return Some(VoiceNavCommand::PrevSlide);
     }
-    if NEXT_CMDS.iter().any(|c| norm_text.contains(c)) {
+    if NEXT_PHRASES.iter().any(|c| norm_text.contains(c))
+        || NEXT_WORDS.iter().any(|w| contains_word(norm_text, w))
+    {
         return Some(VoiceNavCommand::NextSlide);
     }
     None

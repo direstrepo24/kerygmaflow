@@ -5,8 +5,9 @@
 [Setup]
 AppId={{8E9B3C74-5F41-4A12-9B64-3A2C1D8E7F10}
 AppName=KerygmaFlow
-AppVersion=1.0.0
+AppVersion=1.1.2
 AppPublisher=KerygmaFlow
+SetupIconFile=kerygmaflow.ico
 DefaultDirName={localappdata}\KerygmaFlow
 DefaultGroupName=KerygmaFlow
 PrivilegesRequired=lowest
@@ -28,10 +29,11 @@ Source: "..\..\..\dist\KerygmaFlow-Windows\KerygmaFlow.exe"; DestDir: "{app}"; F
 Source: "..\..\..\dist\KerygmaFlow-Windows\bibles\*"; DestDir: "{app}\bibles"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\..\dist\KerygmaFlow-Windows\models\*"; DestDir: "{app}\models"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\..\dist\KerygmaFlow-Windows\LEEME.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "kerygmaflow.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\KerygmaFlow"; Filename: "{app}\KerygmaFlow.exe"
-Name: "{autodesktop}\KerygmaFlow"; Filename: "{app}\KerygmaFlow.exe"; Tasks: desktopicon
+Name: "{group}\KerygmaFlow"; Filename: "{app}\KerygmaFlow.exe"; IconFilename: "{app}\kerygmaflow.ico"
+Name: "{autodesktop}\KerygmaFlow"; Filename: "{app}\KerygmaFlow.exe"; IconFilename: "{app}\kerygmaflow.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\KerygmaFlow.exe"; Description: "{cm:LaunchProgram,KerygmaFlow}"; Flags: nowait postinstall skipifsilent
