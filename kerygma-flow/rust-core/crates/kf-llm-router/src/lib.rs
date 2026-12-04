@@ -36,6 +36,10 @@ pub struct GraphRagContext {
     pub current_slide_title: String,
     pub next_slide_title: Option<String>,
     pub next_slide_keywords: Vec<String>,
+    /// Short excerpt from the preacher's spoken manuscript corresponding to the current slide.
+    pub current_notes_excerpt: Option<String>,
+    /// Short excerpt from the preacher's spoken manuscript corresponding to the NEXT slide.
+    pub next_notes_excerpt: Option<String>,
     pub active_passage_ref: Option<String>,
     /// Top candidate verses from the CSR sermon subgraph / `fst` index.
     pub candidate_verses: Vec<String>,
@@ -132,7 +136,7 @@ impl GemmaRouterHandle {
                 "-ngl",
                 "99",
                 "-c",
-                "1024",
+                "2048",
                 "-t",
                 "4",
                 "--log-disable",
@@ -176,30 +180,40 @@ impl GemmaRouterHandle {
 
     /// Runs a low-latency Graph-RAG semantic classification against local Gemma 3 1B.
     pub fn classify_intent(&self, ctx: &GraphRagContext) -> Result<RouterAction, LlmRouterError> {
-        // Single `user` turn (native Gemma 3 IT template) + GBNF `json_object` constraint + few-shot.
+        // Single `user` turn (native Gemma 3 IT template) + GBNF `json_object` constraint + calm rules.
         let mut prompt = String::from(concat!(
-            "Eres un asistente de predicación bíblica. La entrada proviene de transcripción de voz en español (puede tener pequeños errores fonéticos). Clasifica lo que dijo el predicador y responde SOLO un JSON válido.\n",
-            "Reglas:\n",
-            "- Si cita o parafrasea cualquier versículo conocido de la Biblia (aunque esté incompleto o con errores fonéticos de voz), responde: {\"action\":\"project_verse\",\"reference\":\"Libro Cap:Ver\"}.\n",
-            "- Si pide avanzar o introduce el tema de la siguiente diapositiva, responde: {\"action\":\"next_slide\"}.\n",
+            "Eres un copiloto SERENO y preciso para predicación bíblica en vivo. Tu prioridad es NO distraer ni hacer cambios bruscos. Responde SOLO un JSON válido.\n",
+            "Reglas estrictas:\n",
+            "- Si el predicador sigue desarrollando la idea actual o habla de forma conversacional, responde SIEMPRE: {\"action\":\"none\"}.\n",
+            "- Si cita explícitamente o parafrasea claramente un versículo bíblico (priorizando los candidatos verificados), responde: {\"action\":\"project_verse\",\"reference\":\"Libro Cap:Ver\"}.\n",
+            "- Si introduce claramente el tema de la SIGUIENTE diapositiva (según su título o notas del manuscrito) o pide avanzar, responde: {\"action\":\"next_slide\"}.\n",
             "- Si pide volver a la diapositiva o quitar el versículo, responde: {\"action\":\"return_to_slide\"}.\n",
-            "- SOLO si el predicador dice literalmente 'observemos', 'miremos esa palabra' o 'subrayemos', responde: {\"action\":\"highlight\",\"word\":\"palabra\"}.\n",
-            "- Si es solo un saludo o comentario general sin relación bíblica ni de diapositiva, responde: {\"action\":\"none\"}.\n\n",
+            "- Si pide ir atrás o a la diapositiva anterior, responde: {\"action\":\"prev_slide\"}.\n",
+            "- Ante la menor duda, responde {\"action\":\"none\"}.\n\n",
             "Ejemplos:\n",
-            "Predicador: \"porque tanto amó Dios\" -> {\"action\":\"project_verse\",\"reference\":\"Juan 3:16\"}\n",
-            "Predicador: \"el amor es paciente y benigno\" -> {\"action\":\"project_verse\",\"reference\":\"1 Corintios 13:4\"}\n",
-            "Predicador: \"pasemos al siguiente punto\" -> {\"action\":\"next_slide\"}\n",
-            "Predicador: \"buenos días hermanos\" -> {\"action\":\"none\"}\n\n",
-            "Contexto de la presentación:\n"
+            "Predicador: \"porque las armas de nuestra milicia no son carnales\" -> {\"action\":\"project_verse\",\"reference\":\"2 Corintios 10:4\"}\n",
+            "Predicador: \"ahora pasemos al siguiente punto sobre la identidad\" -> {\"action\":\"next_slide\"}\n",
+            "Predicador: \"hermanos, esto es muy importante para nuestra vida diaria\" -> {\"action\":\"none\"}\n\n",
+            "Contexto actual:\n"
         ));
 
         prompt.push_str(&format!("- Diapositiva actual: {}\n", ctx.current_slide_title));
+        if let Some(ref cur_notes) = ctx.current_notes_excerpt {
+            if !cur_notes.is_empty() {
+                prompt.push_str(&format!("- Notas manuscrito actual: {cur_notes}\n"));
+            }
+        }
         if let Some(ref next_t) = ctx.next_slide_title {
             prompt.push_str(&format!("- Siguiente diapositiva: {next_t}\n"));
         }
+        if let Some(ref next_notes) = ctx.next_notes_excerpt {
+            if !next_notes.is_empty() {
+                prompt.push_str(&format!("- Notas manuscrito SIGUIENTE: {next_notes}\n"));
+            }
+        }
         if !ctx.next_slide_keywords.is_empty() {
             prompt.push_str(&format!(
-                "- Temas siguiente diapositiva: {}\n",
+                "- Palabras clave siguiente diapositiva: {}\n",
                 ctx.next_slide_keywords.join(", ")
             ));
         }

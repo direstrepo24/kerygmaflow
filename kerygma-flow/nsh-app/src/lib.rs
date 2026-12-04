@@ -161,6 +161,21 @@ fn resolve_default_whisper_path() -> PathBuf {
     home_dir().join(".kerygmaflow").join("models").join("ggml-base.bin")
 }
 
+fn resolve_default_gemma_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let portable = dir.join("models").join("gemma-3-1b-it-Q4_K_M.gguf");
+            if portable.exists() {
+                return portable;
+            }
+        }
+    }
+    home_dir()
+        .join(".kerygmaflow")
+        .join("models")
+        .join("gemma-3-1b-it-Q4_K_M.gguf")
+}
+
 fn color_from_rgb(c: u32) -> Hsla {
     rgb(c).into()
 }
@@ -488,6 +503,8 @@ pub fn App() -> impl IntoElement {
     let stage_open = signal(true);
     let tablet_emulation = signal(false);
     let listening = signal(false);
+    let llm_active = signal(false);
+    let notes_loaded = signal(0_u32);
     let live_transcript = signal(String::new());
     let versions = signal(initial_versions);
     let active_version = signal(initial_translation);
@@ -755,6 +772,66 @@ pub fn App() -> impl IntoElement {
                     Err(e) => {
                         status_line.set(format!("⚠ Error tarea imagen: {e}"));
                     }
+                }
+            });
+        }
+    };
+
+    // Load spoken sermon manuscript/notes (.docx/.md/.txt) WITHOUT replacing Keynote/PPTX slides
+    let load_notes = {
+        let sess = session.clone();
+        move || {
+            let sess_bg = sess.clone();
+            spawn(async move {
+                let picked = pick_paths(OpenDialog::default()).await;
+                let Ok(Some(paths)) = picked else {
+                    return;
+                };
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let path_str = path.to_string_lossy().into_owned();
+                status_line.set("📝 Indexando notas del sermón...".to_owned());
+                let sess_run = sess_bg.clone();
+                let res = blocking(move || sess_run.load_sermon_notes(path_str)).await;
+                match res {
+                    Ok(Ok(count)) => {
+                        notes_loaded.set(count);
+                        scope_size.set(sess_bg.sermon_scope_size());
+                        status_line.set(format!(
+                            "✓ Notas cargadas ({count} párrafos · {} versículos indexados)",
+                            sess_bg.sermon_scope_size()
+                        ));
+                    }
+                    Ok(Err(e)) => status_line.set(format!("⚠ Error notas: {e}")),
+                    Err(e) => status_line.set(format!("⚠ Error interno notas: {e}")),
+                }
+            });
+        }
+    };
+
+    // Toggle local Gemma 3 1B Metal Copilot (calm, 4s dwell, manuscript-aware)
+    let toggle_llm = {
+        let sess = session.clone();
+        move || {
+            if llm_active.get() {
+                let _ = sess.stop_llm_router();
+                llm_active.set(false);
+                status_line.set("🧠 Copiloto Gemma 3 detenido".to_owned());
+                return;
+            }
+            let model = resolve_default_gemma_path().to_string_lossy().into_owned();
+            status_line.set("🧠 Iniciando Gemma 3 1B (Metal)...".to_owned());
+            let sess_bg = sess.clone();
+            spawn(async move {
+                let res = blocking(move || sess_bg.start_llm_router(model, 18081)).await;
+                match res {
+                    Ok(Ok(name)) => {
+                        llm_active.set(true);
+                        status_line.set(format!("🧠 Copiloto activo: {name} (modo sereno 4s)"));
+                    }
+                    Ok(Err(e)) => status_line.set(format!("⚠ Error Gemma 3: {e}")),
+                    Err(e) => status_line.set(format!("⚠ Error interno Gemma 3: {e}")),
                 }
             });
         }
@@ -1477,6 +1554,8 @@ pub fn App() -> impl IntoElement {
         let toggle_mic_cb = toggle_mic.clone();
         let import_doc_cb = import_doc.clone();
         let append_img_cb = append_images.clone();
+        let load_notes_cb = load_notes.clone();
+        let toggle_llm_cb = toggle_llm.clone();
         let project_btn_cb = run_project_query.clone();
         let project_submit_cb = run_project_query.clone();
         let cycle_ver_cb = cycle_version.clone();
@@ -1576,8 +1655,59 @@ pub fn App() -> impl IntoElement {
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .child(action_pill("📂 PPT/PDF/Img", 0x1E293B, import_doc_cb))
-                            .child(action_pill("🖼 + Imagen", 0x1D4ED8, append_img_cb))
+                            .child(action_pill("📂 PPT/Key/PDF", 0x1E293B, import_doc_cb))
+                            .child(action_pill("🖼 + Img", 0x1D4ED8, append_img_cb))
+                            .child(
+                                view()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(7.0))
+                                    .bg(move || {
+                                        if notes_loaded.get() > 0 {
+                                            color_from_rgb(0x0F766E)
+                                        } else {
+                                            color_from_rgb(0x1E293B)
+                                        }
+                                    })
+                                    .on_press(load_notes_cb)
+                                    .child(
+                                        text(move || {
+                                            let n = notes_loaded.get();
+                                            if n > 0 {
+                                                format!("📝 Notas ({n})")
+                                            } else {
+                                                "📝 Notas".to_owned()
+                                            }
+                                        })
+                                        .text_size(px(12.0))
+                                        .text_color(color_from_rgb(0xFFFFFF)),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(7.0))
+                                    .bg(move || {
+                                        if llm_active.get() {
+                                            color_from_rgb(0x7C3AED)
+                                        } else {
+                                            color_from_rgb(0x1E293B)
+                                        }
+                                    })
+                                    .on_press(toggle_llm_cb)
+                                    .child(
+                                        text(move || {
+                                            if llm_active.get() {
+                                                "🧠 Gemma 3 ●"
+                                            } else {
+                                                "🧠 Copiloto IA"
+                                            }
+                                        })
+                                        .text_size(px(12.0))
+                                        .text_color(color_from_rgb(0xFFFFFF)),
+                                    ),
+                            )
                             .child(
                                 view()
                                     .px(px(10.0))

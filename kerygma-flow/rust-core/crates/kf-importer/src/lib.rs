@@ -309,6 +309,35 @@ end run
     Err(ImportError::EmptyDocument)
 }
 
+/// Extracts clean plain-text paragraphs from a spoken sermon manuscript (`.docx`, `.md`, `.txt`)
+/// so the LLM Sermon Copilot can align spoken ideas to slides and pre-index all cited/quoted verses.
+pub fn extract_plain_paragraphs(path: impl AsRef<Path>) -> Result<Vec<String>, ImportError> {
+    let path = path.as_ref();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let slides = match ext.as_str() {
+        "docx" => extract_docx_sections(path)?,
+        "md" | "txt" => extract_markdown_sections(path)?,
+        other => return Err(ImportError::UnsupportedFormat(other.to_string())),
+    };
+    let mut out = Vec::with_capacity(slides.len());
+    for s in slides {
+        let combined = if s.body.is_empty() {
+            s.title
+        } else {
+            format!("{} {}", s.title, s.body)
+        };
+        let cleaned = combined.trim().to_string();
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+    }
+    Ok(out)
+}
+
 /// Convenience wrapper importing a document without extracting slide images.
 pub fn import_document_to_sermon(
     path: impl AsRef<Path>,

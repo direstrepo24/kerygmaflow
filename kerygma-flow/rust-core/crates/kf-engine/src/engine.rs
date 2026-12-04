@@ -96,6 +96,11 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
         self.sermon_scope.len()
     }
 
+    /// Expands the sermon's CSR verse subgraph with verses discovered in spoken manuscript notes.
+    pub fn add_to_sermon_scope(&mut self, verse_ids: impl IntoIterator<Item = u32>) {
+        self.sermon_scope.extend(verse_ids);
+    }
+
     pub fn sermon_scope(&self) -> &BTreeSet<u32> {
         &self.sermon_scope
     }

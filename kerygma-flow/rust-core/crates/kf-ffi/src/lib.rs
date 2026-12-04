@@ -10,7 +10,9 @@ use kf_audio_stt::{ExternalAudioPipeline, LiveMicHandle, WhisperStt};
 use kf_bible::{build_sample_rvr1960_kfb, BibleStore};
 use kf_domain::{Cue, CueKind, DecisionTrace, Scene, SceneMedia, Sermon, StageDelta, TemplateId, ThemeConfig};
 use kf_engine::{EngineConfig, KerygmaEngine};
-use kf_importer::{import_document_with_assets, import_image_files_to_sermon};
+use kf_importer::{
+    extract_plain_paragraphs, import_document_with_assets, import_image_files_to_sermon,
+};
 use kf_llm_router::{GemmaRouterHandle, GraphRagContext, RouterAction};
 use kf_stage_server::{
     RemoteController, RemoteSceneDto, RemoteSuggestionDto, StageBroadcastPayload,
@@ -61,6 +63,8 @@ pub struct KerygmaSession {
     storage: Mutex<KerygmaStorage>,
     stage_server: Arc<Mutex<Option<StageServerHandle>>>,
     llm_router: Arc<Mutex<Option<GemmaRouterHandle>>>,
+    manuscript_sections: Arc<RwLock<Vec<String>>>,
+    last_auto_llm_ms: Arc<Mutex<u64>>,
     highlighted_words: Arc<Mutex<Vec<u16>>>,
     original_study: Arc<Mutex<Option<StageOriginalStudyDto>>>,
     live_mic: Mutex<Option<LiveMicHandle>>,
@@ -117,6 +121,8 @@ impl KerygmaSession {
             storage: Mutex::new(storage),
             stage_server: Arc::new(Mutex::new(None)),
             llm_router: Arc::new(Mutex::new(None)),
+            manuscript_sections: Arc::new(RwLock::new(Vec::new())),
+            last_auto_llm_ms: Arc::new(Mutex::new(0)),
             highlighted_words: Arc::new(Mutex::new(Vec::new())),
             original_study: Arc::new(Mutex::new(None)),
             live_mic: Mutex::new(None),
@@ -239,6 +245,8 @@ impl KerygmaSession {
         let queue_arc = Arc::clone(&self.live_queue);
         let server_arc = Arc::clone(&self.stage_server);
         let llm_arc = Arc::clone(&self.llm_router);
+        let notes_arc = Arc::clone(&self.manuscript_sections);
+        let last_llm_arc = Arc::clone(&self.last_auto_llm_ms);
         let hl_arc = Arc::clone(&self.highlighted_words);
         let started_at = self.started_at;
 
@@ -248,6 +256,8 @@ impl KerygmaSession {
                 &bible_lock,
                 &engine_arc,
                 &llm_arc,
+                &notes_arc,
+                &last_llm_arc,
                 &hl_arc,
                 &server_arc,
                 &transcript.text,
@@ -485,6 +495,8 @@ impl KerygmaSession {
             &self.bible,
             &self.engine,
             &self.llm_router,
+            &self.manuscript_sections,
+            &self.last_auto_llm_ms,
             &self.highlighted_words,
             &self.stage_server,
             &transcript,
@@ -786,6 +798,68 @@ impl KerygmaSession {
         }
     }
 
+    /// Loads the preacher's spoken manuscript/notes (`.docx`, `.md`, `.txt`) WITHOUT replacing the
+    /// active presentation slides. Pre-indexes every cited and quoted Bible verse into the CSR
+    /// sermon subgraph and aligns manuscript excerpts to each slide for the calm Gemma 3 1B copilot.
+    pub fn load_sermon_notes(&self, file_path: String) -> Result<u32, FfiError> {
+        let paragraphs = extract_plain_paragraphs(&file_path)
+            .map_err(|e| FfiError::Import { msg: e.to_string() })?;
+        if paragraphs.is_empty() {
+            return Err(FfiError::Import {
+                msg: "El archivo de notas no contiene texto legible".to_string(),
+            });
+        }
+
+        let bible = self.bible.read().map_err(|_| FfiError::LockPoisoned)?;
+        let mut discovered_verses: Vec<u32> = Vec::new();
+        for p in &paragraphs {
+            // 1. Explicit citations (e.g., "Mateo 4:3", "2 Reyes 6:15-18", "Éxodo 15")
+            if let Some(parsed) = kf_bible::parse_spanish_reference(p) {
+                if let Ok((s, e)) = bible.resolve_reference(&parsed) {
+                    for vid in s..=e.min(s + 12) {
+                        discovered_verses.push(vid);
+                    }
+                }
+            }
+            // 2. Quoted or strongly paraphrased verses inside the manuscript paragraph
+            let tokens = kf_bible::normalize::tokenize_spanish(p);
+            if tokens.len() >= 5 {
+                for (vid, hits, score) in bible.retrieve_top_candidates_in_scope(&tokens, None, 2) {
+                    if hits >= 4 && score >= 14.0 {
+                        discovered_verses.push(vid);
+                    }
+                }
+            }
+        }
+
+        let scene_count = {
+            let mut eng = self.engine.lock().map_err(|_| FfiError::LockPoisoned)?;
+            eng.add_to_sermon_scope(discovered_verses);
+            eng.sermon().scenes.len().max(1)
+        };
+
+        // Distribute manuscript paragraphs sequentially across the presentation slides
+        let mut sections = vec![String::new(); scene_count];
+        let total_p = paragraphs.len();
+        for (i, para) in paragraphs.iter().enumerate() {
+            let bucket = (i * scene_count) / total_p;
+            let slot = &mut sections[bucket.min(scene_count - 1)];
+            if !slot.is_empty() {
+                slot.push_str(" | ");
+            }
+            if slot.chars().count() < 260 {
+                let take_n = 260usize.saturating_sub(slot.chars().count());
+                let chunk: String = para.chars().take(take_n).collect();
+                slot.push_str(&chunk);
+            }
+        }
+
+        if let Ok(mut guard) = self.manuscript_sections.write() {
+            *guard = sections;
+        }
+        Ok(total_p as u32)
+    }
+
     /// Appends one or more image slides (`.png`, `.jpg`, `.jpeg`, `.webp`) to the active sermon
     /// without replacing existing PPTX/PDF slides.
     pub fn append_image_files(
@@ -1008,6 +1082,8 @@ impl KerygmaSession {
             &self.bible,
             &self.engine,
             &self.llm_router,
+            &self.manuscript_sections,
+            &self.last_auto_llm_ms,
             &self.highlighted_words,
             &self.stage_server,
             trimmed,
@@ -1027,10 +1103,13 @@ fn clean_verse_text(raw: &str) -> String {
         .to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_transcript_with_graph_rag(
     bible_lock: &Arc<RwLock<Arc<BibleStore>>>,
     engine_arc: &Arc<Mutex<KerygmaEngine<Arc<BibleStore>>>>,
     llm_arc: &Arc<Mutex<Option<GemmaRouterHandle>>>,
+    notes_arc: &Arc<RwLock<Vec<String>>>,
+    last_auto_llm_ms: &Arc<Mutex<u64>>,
     hl_arc: &Arc<Mutex<Vec<u16>>>,
     server_arc: &Arc<Mutex<Option<StageServerHandle>>>,
     transcript: &str,
@@ -1125,6 +1204,15 @@ fn process_transcript_with_graph_rag(
             })
             .collect();
 
+        let (current_notes_excerpt, next_notes_excerpt) = notes_arc
+            .read()
+            .map(|secs| {
+                let cur_n = secs.get(cur_idx).cloned().filter(|s| !s.is_empty());
+                let nxt_n = secs.get(cur_idx + 1).cloned().filter(|s| !s.is_empty());
+                (cur_n, nxt_n)
+            })
+            .unwrap_or((None, None));
+
         (
             tr,
             Some(GraphRagContext {
@@ -1132,6 +1220,8 @@ fn process_transcript_with_graph_rag(
                 current_slide_title,
                 next_slide_title,
                 next_slide_keywords,
+                current_notes_excerpt,
+                next_notes_excerpt,
                 active_passage_ref,
                 candidate_verses,
             }),
@@ -1142,6 +1232,15 @@ fn process_transcript_with_graph_rag(
     let Some(ctx) = rag_ctx_opt else {
         return Some(fast_trace);
     };
+
+    // Calm pulpit dwell guardrail: never trigger two automatic LLM transitions within 4.0s
+    const CALM_DWELL_MS: u64 = 4_000;
+    if let Ok(last) = last_auto_llm_ms.lock() {
+        if *last > 0 && ts_ms.saturating_sub(*last) < CALM_DWELL_MS {
+            return Some(fast_trace);
+        }
+    }
+
     let action = {
         let guard = llm_arc.lock().ok()?;
         let Some(router) = guard.as_ref() else {
@@ -1167,7 +1266,13 @@ fn process_transcript_with_graph_rag(
     let mut eng = engine_arc.lock().ok()?;
     let cur = eng.current_scene();
     let routed_trace = match action {
-        RouterAction::NextSlide => eng.manual_jump(cur + 1, ts_ms),
+        RouterAction::NextSlide => {
+            if ((cur + 1) as usize) < eng.sermon().scenes.len() {
+                eng.manual_jump(cur + 1, ts_ms)
+            } else {
+                None
+            }
+        }
         RouterAction::PrevSlide => {
             if cur > 0 {
                 eng.manual_jump(cur - 1, ts_ms)
@@ -1176,7 +1281,20 @@ fn process_transcript_with_graph_rag(
             }
         }
         RouterAction::ReturnToSlide => Some(eng.clear_overlay(ts_ms)),
-        RouterAction::ProjectVerse { reference } => eng.manual_project_query(&reference, ts_ms),
+        RouterAction::ProjectVerse { reference } => {
+            // Avoid distracting re-projection if the exact same verse is already live on Stage
+            let already_active = eng
+                .active_passage()
+                .map(|(s, e)| format_range_label(&bible, s, e))
+                .is_some_and(|active| {
+                    kf_bible::normalize_spanish(&active) == kf_bible::normalize_spanish(&reference)
+                });
+            if already_active {
+                None
+            } else {
+                eng.manual_project_query(&reference, ts_ms)
+            }
+        }
         RouterAction::HighlightWord { word } => Some(eng.ingest_transcript(
             &format!("observemos la palabra {word}"),
             0.95,
@@ -1186,6 +1304,11 @@ fn process_transcript_with_graph_rag(
     };
 
     if let Some(tr) = routed_trace {
+        if !tr.deltas.is_empty() {
+            if let Ok(mut last) = last_auto_llm_ms.lock() {
+                *last = ts_ms;
+            }
+        }
         sync_highlights_and_broadcast(&bible, &eng, &tr, hl_arc, server_arc);
         Some(tr)
     } else {
@@ -1800,5 +1923,94 @@ mod tests {
                 let _ = session.stop_llm_router();
             }
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn e2e_real_sermon_keynote_docx_and_gemma_copilot() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let kfb = PathBuf::from(&home).join(".kerygmaflow/bibles/RVR1960.kfb");
+        let gemma = PathBuf::from(&home).join(".kerygmaflow/models/gemma-3-1b-it-Q4_K_M.gguf");
+        let key_path = PathBuf::from("/Users/didierrestrepo/dev/fluidtalks/kerygma-flow/docs/Bajo_Su_Abrazo_Protector.key");
+        let docx_path = PathBuf::from("/Users/didierrestrepo/dev/fluidtalks/kerygma-flow/docs/En el poder de Su fuerza.docx");
+        assert!(kfb.exists() && gemma.exists() && key_path.exists() && docx_path.exists());
+
+        let session = KerygmaSession::new_demo(kfb.to_string_lossy().to_string(), 0).unwrap();
+
+        // 1. Load Apple Keynote presentation (.key)
+        session
+            .import_sermon_document(key_path.to_string_lossy().to_string(), 100)
+            .unwrap();
+        let scenes = session.get_scenes().unwrap();
+        println!("Keynote slides imported: {}", scenes.len());
+        assert!(scenes.len() >= 10, "Expected Keynote slides, got {}", scenes.len());
+
+        // 2. Load spoken sermon manuscript (.docx) WITHOUT replacing Keynote slides
+        let notes_count = session
+            .load_sermon_notes(docx_path.to_string_lossy().to_string())
+            .unwrap();
+        println!(
+            "Manuscript loaded: {} paragraphs, CSR sermon_scope = {} verses",
+            notes_count,
+            session.sermon_scope_size()
+        );
+        assert!(notes_count >= 30);
+        assert_eq!(session.get_scenes().unwrap().len(), scenes.len());
+
+        // 3. Start local Gemma 3 1B Metal Copilot
+        let model_name = session
+            .start_llm_router(gemma.to_string_lossy().to_string(), 18089)
+            .unwrap();
+        println!("Gemma 3 1B Copilot online: {model_name}");
+
+        // A. Conversational filler -> MUST stay calm (NoMatch, 0 distractions!)
+        let t0 = Instant::now();
+        let calm = session
+            .ingest_transcript(
+                "hermanos, hay una gran verdad, el ámbito espiritual es muy importante para nuestra vida"
+                    .to_string(),
+                0.93,
+                5_000,
+            )
+            .unwrap();
+        println!("A) Conversational [{} ms] -> {:?} {:?}", t0.elapsed().as_millis(), calm.reason, calm.deltas);
+        assert!(calm.deltas.is_empty(), "Should NOT flicker on conversational speech");
+
+        // B. Quoted verse from manuscript WITHOUT explicit citation -> projects 2 Corintios 10:4
+        let t1 = Instant::now();
+        let qv = session
+            .ingest_transcript(
+                "porque las armas de nuestra milicia no son carnales sino poderosas en Dios".to_string(),
+                0.94,
+                10_000,
+            )
+            .unwrap();
+        println!("B) Quoted verse [{} ms] -> {:?} {:?}", t1.elapsed().as_millis(), qv.reason, qv.deltas);
+        assert!(
+            matches!(qv.deltas.first(), Some(FfiStageDelta::ShowPassage { .. })),
+            "Expected verse projection for 2 Corintios 10:4, got {:?}",
+            qv
+        );
+
+        // C. Explicit citation from manuscript -> projects 2 Reyes 6:15
+        let t2 = Instant::now();
+        let cit = session
+            .ingest_transcript(
+                "recordemos el siervo de Eliseo en 2 Reyes 6:15".to_string(),
+                0.95,
+                15_000,
+            )
+            .unwrap();
+        println!("C) Explicit citation [{} ms] -> {:?} {:?}", t2.elapsed().as_millis(), cit.reason, cit.deltas);
+        assert!(matches!(cit.deltas.first(), Some(FfiStageDelta::ShowPassage { .. })));
+
+        // D. Calm voice command "adelante" -> advances slide smoothly
+        let adv = session
+            .ingest_transcript("adelante".to_string(), 0.96, 20_000)
+            .unwrap();
+        println!("D) Voice 'adelante' -> scene {} -> {}", adv.scene_before, adv.scene_after);
+        assert_eq!(adv.scene_after, adv.scene_before + 1);
+
+        let _ = session.stop_llm_router();
     }
 }
