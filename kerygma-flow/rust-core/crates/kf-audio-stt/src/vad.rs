@@ -20,11 +20,13 @@ impl Default for VadConfig {
     fn default() -> Self {
         Self {
             frame_samples: 320,
-            speech_rms_threshold: 0.008,
-            silence_hangover_frames: 14,
-            min_utterance_samples: 3_840,
-            max_utterance_samples: 80_000,
-            partial_emit_interval_samples: 14_400,
+            speech_rms_threshold: 0.010,
+            silence_hangover_frames: 15,
+            min_utterance_samples: 4_800,
+            max_utterance_samples: 64_000,
+            // Only emit complete utterances (on natural breath pause or 4.0s flush)
+            // to avoid re-transcribing partial fragments 6x and spamming Gemma 3 1B.
+            partial_emit_interval_samples: usize::MAX,
         }
     }
 }

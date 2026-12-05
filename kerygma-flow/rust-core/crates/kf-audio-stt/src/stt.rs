@@ -43,7 +43,8 @@ impl SttEngine for MockStt {
 
 #[cfg(feature = "whisper")]
 pub struct WhisperStt {
-    ctx: whisper_rs::WhisperContext,
+    _ctx: whisper_rs::WhisperContext,
+    state: whisper_rs::WhisperState,
 }
 
 #[cfg(feature = "whisper")]
@@ -55,7 +56,10 @@ impl WhisperStt {
         let params = whisper_rs::WhisperContextParameters::default();
         let ctx = whisper_rs::WhisperContext::new_with_params(model_path, params)
             .map_err(|e| AudioSttError::SttError(e.to_string()))?;
-        Ok(Self { ctx })
+        let state = ctx
+            .create_state()
+            .map_err(|e| AudioSttError::SttError(e.to_string()))?;
+        Ok(Self { _ctx: ctx, state })
     }
 }
 
@@ -82,10 +86,7 @@ impl SttEngine for WhisperStt {
             samples_16khz
         };
 
-        let mut state = self
-            .ctx
-            .create_state()
-            .map_err(|e| AudioSttError::SttError(e.to_string()))?;
+        let state = &mut self.state;
 
         let mut params = whisper_rs::FullParams::new(whisper_rs::SamplingStrategy::Greedy {
             best_of: 1,

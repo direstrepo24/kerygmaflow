@@ -1304,6 +1304,8 @@ fn process_transcript_with_graph_rag(
                 }
             }
         }
+        let top_hits = top_ids.first().map(|(_, h, _)| *h).unwrap_or(0);
+        let verified_candidate_ids: Vec<u32> = top_ids.iter().take(5).map(|(vid, _, _)| *vid).collect();
         let candidate_verses: Vec<String> = top_ids
             .into_iter()
             .take(5)
@@ -1325,24 +1327,55 @@ fn process_transcript_with_graph_rag(
             })
             .unwrap_or((None, None));
 
+        // Pre-LLM Signal Gate: never wake Gemma on casual prayer/filler unless there is
+        // genuine biblical intent, >= 3 overlapping verse words, an active verse to return from,
+        // or >= 2 overlapping keywords with the NEXT slide / next notes!
+        let next_slide_overlap = {
+            let mut nxt_text = next_slide_title.clone().unwrap_or_default();
+            if let Some(ref nn) = next_notes_excerpt {
+                nxt_text.push(' ');
+                nxt_text.push_str(nn);
+            }
+            if !next_slide_keywords.is_empty() {
+                nxt_text.push(' ');
+                nxt_text.push_str(&next_slide_keywords.join(" "));
+            }
+            let nxt_toks = kf_bible::normalize::tokenize_spanish(&nxt_text);
+            tokens
+                .iter()
+                .filter(|t| t.len() >= 4 && nxt_toks.iter().any(|nt| nt == *t))
+                .count()
+        };
+        let has_real_signal = has_biblical_intent
+            || top_hits >= 3
+            || active_passage_ref.is_some()
+            || next_slide_overlap >= 2;
+        if !has_real_signal {
+            return Some(tr);
+        }
+
         (
             tr,
-            Some(GraphRagContext {
-                utterance: rolling_utterance.clone(),
-                current_slide_title,
-                next_slide_title,
-                next_slide_keywords,
-                current_notes_excerpt,
-                next_notes_excerpt,
-                active_passage_ref,
-                has_biblical_intent,
-                candidate_verses,
-            }),
+            Some((
+                GraphRagContext {
+                    utterance: rolling_utterance.clone(),
+                    current_slide_title,
+                    next_slide_title,
+                    next_slide_keywords,
+                    current_notes_excerpt,
+                    next_notes_excerpt,
+                    active_passage_ref,
+                    has_biblical_intent,
+                    candidate_verses,
+                },
+                verified_candidate_ids,
+                top_hits,
+            )),
         )
     };
 
     // 2. Semantic Graph-RAG path (embedded Gemma 3 1B via llama-server on Metal GPU)
-    let Some(ctx) = rag_ctx_opt else {
+    let Some((ctx, verified_candidate_ids, top_hits)) = rag_ctx_opt else {
         return Some(fast_trace);
     };
 
@@ -1395,17 +1428,28 @@ fn process_transcript_with_graph_rag(
         }
         RouterAction::ReturnToSlide => Some(eng.clear_overlay(ts_ms)),
         RouterAction::ProjectVerse { reference } => {
-            // Avoid distracting re-projection if the exact same verse is already live on Stage
-            let already_active = eng
-                .active_passage()
-                .map(|(s, e)| format_range_label(&bible, s, e))
-                .is_some_and(|active| {
-                    kf_bible::normalize_spanish(&active) == kf_bible::normalize_spanish(&reference)
+            // Strict Grounding Gate: ONLY accept a verse suggested by Gemma if:
+            // 1. It parses & resolves cleanly in RVR1960.kfb (short range <= 4 verses), AND
+            // 2. At least one verse ID is in our verified Top-5 FST/CSR candidates (0 hallucinations!), AND
+            // 3. Either explicit biblical intent was spoken or >= 3 content words matched.
+            let grounded = kf_bible::parse_spanish_reference(&reference)
+                .and_then(|pr| bible.resolve_reference(&pr).ok())
+                .filter(|&(s, e)| {
+                    e >= s
+                        && (e - s) <= 4
+                        && (ctx.has_biblical_intent || top_hits >= 3)
+                        && (s..=e).any(|vid| verified_candidate_ids.contains(&vid))
                 });
+            let Some((s, e)) = grounded else {
+                eprintln!("[kf-llm-router] rejected ungrounded ref={reference:?}");
+                return Some(fast_trace);
+            };
+            // Avoid distracting re-projection if the exact same verse is already live on Stage
+            let already_active = eng.active_passage() == Some((s, e));
             if already_active {
                 None
             } else {
-                eng.manual_project_query(&reference, ts_ms)
+                Some(eng.project_passage_ids(s, e, ts_ms))
             }
         }
         RouterAction::HighlightWord { word } => Some(eng.ingest_transcript(
