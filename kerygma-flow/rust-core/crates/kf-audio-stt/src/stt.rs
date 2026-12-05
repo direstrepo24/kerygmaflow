@@ -101,7 +101,7 @@ impl SttEngine for WhisperStt {
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
         params.set_initial_prompt(
-            "Adelante, siguiente, atrás, anterior, diapositiva siguiente, diapositiva anterior, volver a la diapositiva. La Biblia, la Escritura dice, escrito está, Génesis, Éxodo, Josué, Reyes, Salmos, Proverbios, Isaías, Mateo, Marcos, Lucas, Juan, Hechos, Romanos, Corintios, Gálatas, Efesios, Filipenses, Colosenses, Tesalonicenses, Timoteo, Hebreos, Santiago, Pedro, Apocalipsis.",
+            "Adelante, siguiente, atrás, anterior, diapositiva siguiente, diapositiva anterior, volver a la diapositiva, volvamos a la diapositiva. La Biblia, la Escritura dice, escrito está, Génesis, Éxodo, Josué, Rut, Reyes, Nehemías, Job, Salmos, Proverbios, Eclesiastés, Isaías, Daniel, Mateo, Marcos, Lucas, Juan, Hechos, Romanos, Corintios, Gálatas, Efesios, Filipenses, Colosenses, Tesalonicenses, Timoteo, Tito, Filemón, Hebreos, Santiago, Pedro, Judas, Apocalipsis.",
         );
 
         state

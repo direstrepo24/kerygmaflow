@@ -1180,11 +1180,11 @@ fn process_transcript_with_graph_rag(
     confidence: f32,
     ts_ms: u64,
 ) -> Option<DecisionTrace> {
-    // 0. Maintain 8-second rolling speech buffer so pauses after "la Escritura dice..."
-    //    never lose the biblical intent cue or split a paraphrased verse in half.
+    // 0. Maintain 12-second rolling speech buffer so pauses after "la Escritura dice..."
+    //    or multi-clause pulpit ideas ("con armas carnales... son poderosas") stay together.
     let rolling_utterance = {
         let mut buf = rolling_arc.lock().ok()?;
-        let cutoff = ts_ms.saturating_sub(8_000);
+        let cutoff = ts_ms.saturating_sub(12_000);
         buf.retain(|(t, _)| *t >= cutoff);
         let cleaned = transcript.trim();
         if !cleaned.is_empty() {
@@ -1299,6 +1299,9 @@ fn process_transcript_with_graph_rag(
             }
         }
         let top_hits = top_ids.first().map(|(_, h, _)| *h).unwrap_or(0);
+        let top_score = top_ids.first().map(|(_, _, sc)| *sc).unwrap_or(0.0);
+        let strong_sermon_idea =
+            !scope.is_empty() && !has_biblical_intent && top_hits >= 2 && top_score >= 12.0;
         let verified_candidate_ids: Vec<u32> = top_ids.iter().take(5).map(|(vid, _, _)| *vid).collect();
         let candidate_verses: Vec<String> = top_ids
             .into_iter()
@@ -1340,9 +1343,18 @@ fn process_transcript_with_graph_rag(
                 .filter(|t| t.len() >= 4 && nxt_toks.iter().any(|nt| nt == *t))
                 .count()
         };
+        // Manual-projection lock & 12-second calm reading dwell:
+        // Never wake Gemma just to dismiss a verse the preacher manually searched/projected,
+        // and give auto-projected verses at least 12s on screen before allowing auto-return.
+        const AUTO_VERSE_MIN_DWELL_MS: u64 = 12_000;
+        let can_auto_return = active_passage_ref.is_some()
+            && !eng.is_manual_passage()
+            && ts_ms.saturating_sub(eng.passage_shown_ms()) >= AUTO_VERSE_MIN_DWELL_MS;
+
         let has_real_signal = has_biblical_intent
             || top_hits >= 3
-            || active_passage_ref.is_some()
+            || strong_sermon_idea
+            || can_auto_return
             || next_slide_overlap >= 2;
         if !has_real_signal {
             return Some(tr);
@@ -1358,18 +1370,23 @@ fn process_transcript_with_graph_rag(
                     next_slide_keywords,
                     current_notes_excerpt,
                     next_notes_excerpt,
-                    active_passage_ref,
+                    active_passage_ref: if can_auto_return {
+                        active_passage_ref
+                    } else {
+                        None
+                    },
                     has_biblical_intent,
                     candidate_verses,
                 },
                 verified_candidate_ids,
                 top_hits,
+                top_score,
             )),
         )
     };
 
     // 2. Semantic Graph-RAG path (embedded Gemma 3 1B via llama-server on Metal GPU)
-    let Some((ctx, verified_candidate_ids, top_hits)) = rag_ctx_opt else {
+    let Some((ctx, verified_candidate_ids, top_hits, top_score)) = rag_ctx_opt else {
         return Some(fast_trace);
     };
 
@@ -1420,20 +1437,33 @@ fn process_transcript_with_graph_rag(
                 None
             }
         }
-        RouterAction::ReturnToSlide => Some(eng.clear_overlay(ts_ms)),
+        RouterAction::ReturnToSlide => {
+            // NEVER auto-dismiss a manually projected verse (from search bar / click),
+            // and never auto-dismiss an auto-projected verse before 12 seconds of calm reading.
+            const AUTO_VERSE_MIN_DWELL_MS: u64 = 12_000;
+            if eng.is_manual_passage()
+                || ts_ms.saturating_sub(eng.passage_shown_ms()) < AUTO_VERSE_MIN_DWELL_MS
+            {
+                eprintln!("[kf-llm-router] suppressed ReturnToSlide (manual lock or <12s dwell)");
+                None
+            } else {
+                Some(eng.clear_overlay(ts_ms))
+            }
+        }
         RouterAction::ProjectVerse { reference } => {
             // Strict Grounding Gate: ONLY accept a verse suggested by Gemma if:
             // 1. It parses & resolves cleanly in RVR1960.kfb (short range <= 4 verses), AND
             // 2. At least one verse ID is in our verified Top-5 FST/CSR candidates (0 hallucinations!), AND
-            // 3. Either explicit biblical intent was spoken or >= 3 content words matched, AND
+            // 3. Explicit biblical intent OR >= 3 content words OR strong high-IDF sermon-scope match, AND
             // 4. When !has_biblical_intent and sermon_scope is loaded, it MUST be inside sermon_scope!
             let scope_locked = !ctx.has_biblical_intent && !eng.sermon_scope().is_empty();
+            let strong_sermon_match = scope_locked && top_hits >= 2 && top_score >= 12.0;
             let grounded = kf_bible::parse_spanish_reference(&reference)
                 .and_then(|pr| bible.resolve_reference(&pr).ok())
                 .filter(|&(s, e)| {
                     e >= s
                         && (e - s) <= 4
-                        && (ctx.has_biblical_intent || top_hits >= 3)
+                        && (ctx.has_biblical_intent || top_hits >= 3 || strong_sermon_match)
                         && (s..=e).any(|vid| verified_candidate_ids.contains(&vid))
                         && (!scope_locked || (s..=e).any(|vid| eng.sermon_scope().contains(&vid)))
                 });
@@ -1446,7 +1476,7 @@ fn process_transcript_with_graph_rag(
             if already_active {
                 None
             } else {
-                Some(eng.project_passage_ids(s, e, ts_ms))
+                Some(eng.auto_project_passage_ids(s, e, ts_ms))
             }
         }
         RouterAction::HighlightWord { word } => Some(eng.ingest_transcript(
@@ -2249,6 +2279,30 @@ mod tests {
             "Expected full-Bible unlock with 'la escritura nos habla', got {:?}",
             unlocked
         );
+
+        // I. Manual search projection (Romanos 7:18-20) MUST NOT be dismissed by Gemma while preaching,
+        //    and MUST dismiss immediately when preacher says "volviendo a la diapositiva".
+        let man = session
+            .manual_project_query("Romanos 7:18-20".to_string(), 60_000)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(man.deltas.first(), Some(FfiStageDelta::ShowPassage { .. })));
+        let stay = session
+            .ingest_transcript(
+                "esto nos muestra cómo luchamos cada día en nuestra mente y corazón".to_string(),
+                0.95,
+                65_000,
+            )
+            .unwrap();
+        println!("I) Speech while manual verse is live -> {:?} {:?}", stay.reason, stay.deltas);
+        assert!(
+            !stay.deltas.iter().any(|d| matches!(d, FfiStageDelta::ClearOverlay)),
+            "Manual verse MUST NOT be auto-dismissed by Gemma!"
+        );
+        let dismiss = session
+            .ingest_transcript("volviendo a la diapositiva".to_string(), 0.96, 70_000)
+            .unwrap();
+        assert!(dismiss.deltas.iter().any(|d| matches!(d, FfiStageDelta::ClearOverlay)));
 
         let _ = session.stop_llm_router();
     }

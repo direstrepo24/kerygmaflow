@@ -257,7 +257,20 @@ fn parse_chapter_and_verses(tokens: &[&str]) -> Option<(u16, u16, Option<u16>)> 
     if chapter == 0 {
         return None;
     }
+    let chapter_tok = tokens[idx];
     idx += used;
+
+    // Whisper sometimes concatenates spoken chapter+verse into one number ("Tito 214" -> 2:14).
+    // No book in the Bible has > 150 chapters (Salmos 150), so 3–4 digit values > 150 can be
+    // split cleanly into (chapter, verse) when no explicit verse token follows.
+    if chapter > 150 && chapter_tok.chars().all(|c| c.is_ascii_digit()) {
+        let ch = chapter / 100;
+        let v = chapter % 100;
+        if ch >= 1 && ch <= 150 && v >= 1 {
+            return Some((ch, v, None));
+        }
+        return None;
+    }
 
     // Skip optional connectors between chapter and verse ("versiculo", "verso", "del", "de", "el", "v", "vv").
     let mut saw_range_prefix = false;
@@ -273,14 +286,38 @@ fn parse_chapter_and_verses(tokens: &[&str]) -> Option<(u16, u16, Option<u16>)> 
         idx += 1;
     }
 
-    let (start_verse, used) = parse_spanish_number(&tokens[idx..])?;
+    let (mut start_verse, used) = parse_spanish_number(&tokens[idx..])?;
     if start_verse == 0 {
         return None;
     }
+    let verse_tok = tokens[idx];
     idx += used;
 
     // Optional range connector: "al", "hasta", "hasta el", "a", "y".
     let mut end_verse = None;
+
+    // Whisper sometimes concatenates a spoken verse range into a single 3–4 digit number
+    // (e.g. "Romanos, siete. El 1820." for "Romanos 7 del 18 al 20", or "810" for "8 al 10").
+    // Longest chapter in the Bible is Salmos 119 (176 verses), so any value > 176 is a range!
+    if start_verse > 176 && verse_tok.chars().all(|c| c.is_ascii_digit()) {
+        let split = if verse_tok.len() == 4 {
+            let a = start_verse / 100;
+            let b = start_verse % 100;
+            (a >= 1 && b > a && b <= 176 && (b - a) <= 20).then_some((a, b))
+        } else if verse_tok.len() == 3 {
+            let a = start_verse / 100;
+            let b = start_verse % 100;
+            (a >= 1 && b > a && b <= 176 && (b - a) <= 20).then_some((a, b))
+        } else {
+            None
+        };
+        if let Some((a, b)) = split {
+            start_verse = a;
+            end_verse = Some(b);
+            return Some((chapter, start_verse, end_verse));
+        }
+        return None;
+    }
     if idx < tokens.len() {
         let range_skip = match tokens[idx] {
             "al" | "a" | "y" => Some(1),
@@ -485,5 +522,19 @@ mod tests {
         assert_eq!(p6.book_id, 52);
         assert_eq!(p6.chapter, 5);
         assert_eq!(p6.start_verse, 23);
+
+        // Whisper concatenated digits: "Romanos, siete. El 1820." -> Romanos 7:18-20
+        let p7 = parse_spanish_reference("Romanos, siete. El 1820.").unwrap();
+        assert_eq!(p7.book_id, 45);
+        assert_eq!(p7.chapter, 7);
+        assert_eq!(p7.start_verse, 18);
+        assert_eq!(p7.end_verse, Some(20));
+
+        // Whisper concatenated chapter+verse: "Tito 214" -> Tito 2:14
+        let p8 = parse_spanish_reference("en Tito 214 dice").unwrap();
+        assert_eq!(p8.book_id, 56);
+        assert_eq!(p8.chapter, 2);
+        assert_eq!(p8.start_verse, 14);
+        assert_eq!(p8.end_verse, None);
     }
 }

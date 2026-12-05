@@ -60,6 +60,11 @@ pub struct KerygmaEngine<B: Borrow<BibleStore>> {
     recent_chunks: Vec<(u64, String)>,
     /// Cooldown timestamp preventing partial+final VAD chunks from firing a voice command twice.
     last_nav_cmd_ms: Option<u64>,
+    /// True when the active scripture overlay was projected manually (search bar / UI click).
+    /// Prevents autonomous LLM `ReturnToSlide` from dismissing a manually chosen verse.
+    passage_is_manual: bool,
+    /// Timestamp (ms) when the current scripture overlay was projected (for calm reading dwell).
+    passage_shown_ms: u64,
     traces: Vec<DecisionTrace>,
 }
 
@@ -88,6 +93,8 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
             sermon_scope,
             recent_chunks: Vec::new(),
             last_nav_cmd_ms: None,
+            passage_is_manual: false,
+            passage_shown_ms: 0,
             traces: Vec::new(),
         }
     }
@@ -105,7 +112,8 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
         &self.sermon_scope
     }
 
-    /// Directly projects an explicit `[start_id..=end_id]` passage (e.g. clicked from autocomplete).
+    /// Directly projects an explicit `[start_id..=end_id]` passage from manual user action
+    /// (search bar, autocomplete click, `/control` remote). Locks against autonomous LLM dismissal.
     pub fn project_passage_ids(
         &mut self,
         start_id: VerseId,
@@ -115,12 +123,42 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
         let before = self.current_scene;
         self.recent_chunks.clear();
         self.aligner = PassageAligner::from_store(self.bible.borrow(), start_id, end_id, &[]);
+        self.passage_is_manual = true;
+        self.passage_shown_ms = timestamp_ms;
         self.record(
             timestamp_ms,
             before,
             DecisionReason::ManualOverride,
             vec![StageDelta::ShowPassage { start_id, end_id }],
         )
+    }
+
+    /// Projects a `[start_id..=end_id]` passage autonomously (e.g. from grounded Gemma copilot).
+    pub fn auto_project_passage_ids(
+        &mut self,
+        start_id: VerseId,
+        end_id: VerseId,
+        timestamp_ms: u64,
+    ) -> DecisionTrace {
+        let before = self.current_scene;
+        self.recent_chunks.clear();
+        self.aligner = PassageAligner::from_store(self.bible.borrow(), start_id, end_id, &[]);
+        self.passage_is_manual = false;
+        self.passage_shown_ms = timestamp_ms;
+        self.record(
+            timestamp_ms,
+            before,
+            DecisionReason::PassageProjected,
+            vec![StageDelta::ShowPassage { start_id, end_id }],
+        )
+    }
+
+    pub fn is_manual_passage(&self) -> bool {
+        self.passage_is_manual && self.aligner.is_some()
+    }
+
+    pub fn passage_shown_ms(&self) -> u64 {
+        self.passage_shown_ms
     }
 
     /// Hot-swaps the active BibleStore (e.g. switching RVR1960 <-> RV1909) while keeping scene/passage state.
@@ -174,6 +212,8 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
         let (start_id, end_id) = resolved;
         self.recent_chunks.clear();
         self.aligner = PassageAligner::from_store(self.bible.borrow(), start_id, end_id, &[]);
+        self.passage_is_manual = true;
+        self.passage_shown_ms = timestamp_ms;
         Some(self.record(
             timestamp_ms,
             before,
@@ -295,6 +335,7 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
                 }
                 VoiceNavCommand::ReturnToSlide => {
                     self.aligner = None;
+                    self.passage_is_manual = false;
                     return self.record(
                         timestamp_ms,
                         scene_before,
@@ -392,6 +433,8 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
                 self.recent_chunks.clear();
                 self.aligner =
                     PassageAligner::from_store(self.bible.borrow(), start_id, end_id, &[]);
+                self.passage_is_manual = false;
+                self.passage_shown_ms = timestamp_ms;
                 return self.record(
                     timestamp_ms,
                     scene_before,
@@ -673,6 +716,7 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
     pub fn clear_overlay(&mut self, timestamp_ms: u64) -> DecisionTrace {
         let before = self.current_scene;
         self.aligner = None;
+        self.passage_is_manual = false;
         self.record(
             timestamp_ms,
             before,
@@ -684,6 +728,7 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
     fn commit_scene(&mut self, target: SceneId) -> Vec<StageDelta> {
         self.history.push(self.current_scene);
         self.current_scene = target;
+        self.passage_is_manual = false;
         self.sync_scene_media(target)
     }
 
@@ -828,8 +873,10 @@ fn detect_voice_nav_command(norm_text: &str) -> Option<VoiceNavCommand> {
     const RETURN_CMDS: &[&str] = &[
         "volvamos a la diapositiva",
         "volver a la diapositiva",
+        "volviendo a la diapositiva",
         "volvamos a la dispositiva",
         "volver a la dispositiva",
+        "volviendo a la dispositiva",
         "regresa a la diapositiva",
         "volvamos a la presentacion",
         "volver a la presentacion",
