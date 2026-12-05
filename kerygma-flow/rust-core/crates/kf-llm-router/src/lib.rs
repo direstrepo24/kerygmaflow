@@ -186,7 +186,7 @@ impl GemmaRouterHandle {
         let mut prompt = String::from(concat!(
             "Eres un copiloto SERENO y preciso para predicación bíblica en vivo. Tu prioridad es NO distraer ni hacer cambios bruscos. Responde SOLO un JSON válido.\n",
             "Reglas estrictas:\n",
-            "- Si el predicador cita, parafrasea o expresa la idea de un versículo bíblico (especialmente si dice 'la Escritura dice', 'la palabra de Dios dice', 'escrito está', 'recordemos' o coincide con alguno de los candidatos verificados), responde: {\"action\":\"project_verse\",\"reference\":\"Libro Cap:Ver\"}.\n",
+            "- Si el predicador cita, parafrasea o expresa la idea de un versículo bíblico (especialmente si dice 'la Escritura dice', 'la palabra de Dios dice', 'escrito está', 'recordemos' o coincide con alguno de los candidatos verificados), responde con una cita exacta de los candidatos, ej.: {\"action\":\"project_verse\",\"reference\":\"Efesios 6:12\"}. NUNCA inventes títulos ni libros.\n",
             "- Si hay un versículo activo en pantalla y el predicador ya terminó de leerlo y vuelve a desarrollar la idea de la diapositiva (o dice 'volvamos', 'seguimos', 'en la diapositiva'), responde: {\"action\":\"return_to_slide\"}.\n",
             "- Si introduce claramente el tema de la SIGUIENTE diapositiva (según su título o notas del manuscrito) o pide avanzar, responde: {\"action\":\"next_slide\"}.\n",
             "- Si pide ir atrás o a la diapositiva anterior, responde: {\"action\":\"prev_slide\"}.\n",

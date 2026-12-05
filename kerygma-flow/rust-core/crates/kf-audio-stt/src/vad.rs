@@ -20,7 +20,7 @@ impl Default for VadConfig {
     fn default() -> Self {
         Self {
             frame_samples: 320,
-            speech_rms_threshold: 0.010,
+            speech_rms_threshold: 0.014,
             silence_hangover_frames: 15,
             min_utterance_samples: 4_800,
             max_utterance_samples: 64_000,
