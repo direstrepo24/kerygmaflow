@@ -1220,6 +1220,10 @@ fn process_transcript_with_graph_rag(
                 | "la palabra de dios nos habla"
                 | "en la palabra de dios"
                 | "en la palabra de dios dice"
+                | "miremos en la palabra de dios"
+                | "miremos lo que dice la palabra de dios"
+                | "miremos lo que dice la escritura"
+                | "miremos en la escritura"
                 | "la palabra nos habla"
                 | "la palabra dice"
                 | "la escritura dice"
@@ -1343,18 +1347,11 @@ fn process_transcript_with_graph_rag(
                 .filter(|t| t.len() >= 4 && nxt_toks.iter().any(|nt| nt == *t))
                 .count()
         };
-        // Manual-projection lock & 12-second calm reading dwell:
-        // Never wake Gemma just to dismiss a verse the preacher manually searched/projected,
-        // and give auto-projected verses at least 12s on screen before allowing auto-return.
-        const AUTO_VERSE_MIN_DWELL_MS: u64 = 12_000;
-        let can_auto_return = active_passage_ref.is_some()
-            && !eng.is_manual_passage()
-            && ts_ms.saturating_sub(eng.passage_shown_ms()) >= AUTO_VERSE_MIN_DWELL_MS;
-
+        // Never wake Gemma just to dismiss an active verse: returning to the slide is strictly
+        // controlled by explicit voice commands ("volvamos a la diapositiva", "adelante") or UI click.
         let has_real_signal = has_biblical_intent
             || top_hits >= 3
             || strong_sermon_idea
-            || can_auto_return
             || next_slide_overlap >= 2;
         if !has_real_signal {
             return Some(tr);
@@ -1370,11 +1367,7 @@ fn process_transcript_with_graph_rag(
                     next_slide_keywords,
                     current_notes_excerpt,
                     next_notes_excerpt,
-                    active_passage_ref: if can_auto_return {
-                        active_passage_ref
-                    } else {
-                        None
-                    },
+                    active_passage_ref: None,
                     has_biblical_intent,
                     candidate_verses,
                 },
@@ -1438,17 +1431,11 @@ fn process_transcript_with_graph_rag(
             }
         }
         RouterAction::ReturnToSlide => {
-            // NEVER auto-dismiss a manually projected verse (from search bar / click),
-            // and never auto-dismiss an auto-projected verse before 12 seconds of calm reading.
-            const AUTO_VERSE_MIN_DWELL_MS: u64 = 12_000;
-            if eng.is_manual_passage()
-                || ts_ms.saturating_sub(eng.passage_shown_ms()) < AUTO_VERSE_MIN_DWELL_MS
-            {
-                eprintln!("[kf-llm-router] suppressed ReturnToSlide (manual lock or <12s dwell)");
-                None
-            } else {
-                Some(eng.clear_overlay(ts_ms))
-            }
+            // Returning to the slide is 100% explicit via deterministic voice commands
+            // ("volvamos a la diapositiva", "volviendo a la diapositiva") or UI click.
+            // Never let the 1B LLM autonomously dismiss a live verse!
+            eprintln!("[kf-llm-router] suppressed autonomous ReturnToSlide (explicit voice/UI only)");
+            None
         }
         RouterAction::ProjectVerse { reference } => {
             // Strict Grounding Gate: ONLY accept a verse suggested by Gemma if:

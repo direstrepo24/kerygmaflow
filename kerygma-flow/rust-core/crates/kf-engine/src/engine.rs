@@ -270,9 +270,10 @@ impl<B: Borrow<BibleStore>> KerygmaEngine<B> {
         let norm = normalize_spanish(transcript);
         let tokens = tokenize_spanish(transcript);
 
-        // Maintain a 4-second rolling window so natural pauses don't break scripture references.
+        // Maintain a 7-second rolling window so natural pauses don't break scripture references
+        // (e.g. "Segunda de Corintios 10" ... pause ... "4 y 5").
         self.recent_chunks
-            .retain(|(ts, _)| timestamp_ms.saturating_sub(*ts) <= 4_000);
+            .retain(|(ts, _)| timestamp_ms.saturating_sub(*ts) <= 7_000);
         if !norm.is_empty() {
             if self.recent_chunks.last().map(|(_, s)| s.as_str()) != Some(norm.as_str()) {
                 self.recent_chunks.push((timestamp_ms, norm.clone()));
@@ -1004,6 +1005,11 @@ fn has_emphasis_trigger(norm_text: &str) -> bool {
 /// Explicit Spanish preacher intent phrases that arm spontaneous scripture idea search.
 const INTENT_TRIGGERS: &[&str] = &[
     "en la palabra de dios dice",
+    "miremos lo que dice la palabra de dios",
+    "miremos lo que dice la palabra",
+    "miremos lo que dice la escritura",
+    "miremos en la palabra de dios",
+    "miremos en la escritura",
     "la palabra de dios nos habla",
     "la palabra de dios nos dice",
     "la palabra de dios dice",
