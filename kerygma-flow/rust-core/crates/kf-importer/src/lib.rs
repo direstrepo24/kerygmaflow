@@ -169,6 +169,35 @@ fn extract_image_slides(
     Ok(slides)
 }
 
+fn is_keynote_internal_asset(lower_name: &str) -> bool {
+    let fname = lower_name.rsplit('/').next().unwrap_or(lower_name);
+    fname.contains("-small-")
+        || fname.contains("small.")
+        || fname.starts_with("placeholderimage")
+        || fname.starts_with("presetimagefill")
+        || fname.starts_with("bullet_")
+        || fname.starts_with("mt-")
+        || fname.starts_with("st-")
+        || fname.starts_with("preview-")
+        || fname == "preview.jpg"
+}
+
+fn natural_slide_key(name: &str) -> (u32, String) {
+    let fname = name.rsplit('/').next().unwrap_or(name);
+    let mut digits = String::new();
+    let mut started = false;
+    for ch in fname.chars() {
+        if ch.is_ascii_digit() {
+            started = true;
+            digits.push(ch);
+        } else if started {
+            break;
+        }
+    }
+    let num = digits.parse::<u32>().unwrap_or(u32::MAX);
+    (num, fname.to_ascii_lowercase())
+}
+
 /// Imports an Apple Keynote (`.key`) presentation:
 /// 1. On macOS: exports `.key` -> temporary `.pptx` via native Keynote AppleScript (preserving
 ///    all slides, text, images, and Scripture RAG indexing), then feeds it to `extract_pptx_slides`.
@@ -231,16 +260,17 @@ end run
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| {
+                    let lower = p.to_string_lossy().to_ascii_lowercase();
                     matches!(
                         p.extension()
                             .and_then(|e| e.to_str())
                             .map(|s| s.to_ascii_lowercase())
                             .as_deref(),
                         Some("png" | "jpg" | "jpeg" | "webp")
-                    )
+                    ) && !is_keynote_internal_asset(&lower)
                 })
                 .collect();
-            entries.sort();
+            entries.sort_by_key(|p| natural_slide_key(&p.to_string_lossy()));
             extracted_paths.extend(entries);
         }
         if extracted_paths.is_empty() {
@@ -261,15 +291,20 @@ end run
                 .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
                 .filter(|n| {
                     let lower = n.to_ascii_lowercase();
-                    (lower.starts_with("data/") || lower == "preview.jpg")
+                    lower.starts_with("data/")
                         && (lower.ends_with(".png")
                             || lower.ends_with(".jpg")
                             || lower.ends_with(".jpeg")
                             || lower.ends_with(".webp"))
-                        && !lower.contains("small")
+                        && !is_keynote_internal_asset(&lower)
                 })
                 .collect();
-            media_names.sort();
+            media_names.sort_by_key(|n| natural_slide_key(n));
+            if media_names.is_empty() {
+                if archive.by_name("preview.jpg").is_ok() {
+                    media_names.push("preview.jpg".to_string());
+                }
+            }
 
             let mut slides = Vec::new();
             for (idx, name) in media_names.iter().enumerate() {

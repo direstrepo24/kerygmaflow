@@ -709,6 +709,8 @@ pub fn App() -> impl IntoElement {
                             .map(|s| s.title.clone())
                             .unwrap_or_else(|| "Presentación".to_owned());
                         scenes.set(sc);
+                        scene_notes.set(Vec::new());
+                        notes_loaded.set(0);
                         active_scene_idx.set(0);
                         projected.set(None);
                         apply_after(&trace.deltas);

@@ -2053,13 +2053,27 @@ mod tests {
 
         let session = KerygmaSession::new_demo(kfb.to_string_lossy().to_string(), 0).unwrap();
 
-        // 1. Load Apple Keynote presentation (.key)
+        // 0. Verify both real PPTX decks import cleanly with 0 ghost slides
+        for pptx_path in [
+            "/Users/didierrestrepo/dev/fluidtalks/kerygma-flow/docs/En_el_Poder_de_Su_Fuerza_(5).pptx",
+            "/Users/didierrestrepo/dev/fluidtalks/kerygma-flow/docs/Fe dimensiones.pptx",
+        ] {
+            session.import_sermon_document(pptx_path.to_string(), 50).unwrap();
+            let p_scenes = session.get_scenes().unwrap();
+            println!("PPTX {} -> {} slides", pptx_path, p_scenes.len());
+            assert!(p_scenes.len() >= 10 && p_scenes.len() <= 35, "Unexpected PPTX slide count: {}", p_scenes.len());
+        }
+
+        // 1. Load Apple Keynote presentation (.key) — MUST have exact 15 real slides (0 shadow/preset/thumbnail ghosts!)
         session
             .import_sermon_document(key_path.to_string_lossy().to_string(), 100)
             .unwrap();
         let scenes = session.get_scenes().unwrap();
         println!("Keynote slides imported: {}", scenes.len());
-        assert!(scenes.len() >= 10, "Expected Keynote slides, got {}", scenes.len());
+        for s in &scenes {
+            println!("  KEY [{}] {} ({})", s.index + 1, s.title, s.media_kind);
+        }
+        assert_eq!(scenes.len(), 15, "Expected exact 15 Keynote slides (0 shadow/template ghosts), got {}", scenes.len());
 
         // 2. Load spoken sermon manuscript (.docx) WITHOUT replacing Keynote slides
         let notes_count = session
