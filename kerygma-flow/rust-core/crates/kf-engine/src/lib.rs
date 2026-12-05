@@ -12,4 +12,4 @@ pub mod align;
 pub mod engine;
 
 pub use align::PassageAligner;
-pub use engine::{EngineConfig, KerygmaEngine, extract_intent_clause};
+pub use engine::{EngineConfig, KerygmaEngine, extract_intent_clause, has_intent_trigger};

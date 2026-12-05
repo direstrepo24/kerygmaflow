@@ -1163,26 +1163,7 @@ fn clean_verse_text(raw: &str) -> String {
 }
 
 fn has_biblical_intent_cue(norm_text: &str) -> bool {
-    const CUES: &[&str] = &[
-        "la escritura dice",
-        "la escritura nos dice",
-        "en la escritura dice",
-        "la palabra de dios dice",
-        "la palabra de dios nos dice",
-        "la palabra dice",
-        "la biblia dice",
-        "la biblia nos dice",
-        "la biblia nos ensena",
-        "escrito esta",
-        "esta escrito",
-        "como dice el senor",
-        "como dice la palabra",
-        "como dice pablo",
-        "dice el apostol",
-        "recordemos lo que dice",
-        "recordemos cuando",
-    ];
-    CUES.iter().any(|c| norm_text.contains(c))
+    kf_engine::has_intent_trigger(norm_text)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1236,14 +1217,23 @@ fn process_transcript_with_graph_rag(
             "la palabra de dios"
                 | "la palabra de dios dice"
                 | "la palabra de dios nos dice"
+                | "la palabra de dios nos habla"
                 | "en la palabra de dios"
                 | "en la palabra de dios dice"
+                | "la palabra nos habla"
+                | "la palabra dice"
                 | "la escritura dice"
                 | "la escritura nos dice"
+                | "la escritura nos habla"
                 | "en la escritura dice"
                 | "la biblia dice"
                 | "la biblia nos dice"
+                | "la biblia nos habla"
                 | "la biblia nos ensena"
+                | "busquemos en la escritura"
+                | "busquemos en la biblia"
+                | "busquemos en la palabra"
+                | "vamos a leer"
                 | "escrito esta"
                 | "esta escrito"
                 | "como dice el senor"
@@ -1286,8 +1276,12 @@ fn process_transcript_with_graph_rag(
             .active_passage()
             .map(|(s, e)| format_range_label(&bible, s, e));
 
-        // Retrieve Top-5 high-signal Graph-RAG candidates over the full 8-second rolling window
-        // (sermon CSR subgraph first, then full RVR1960 FST TF-IDF).
+        // Strict 2-Tier Graph-RAG Scope Lock over the 8-second rolling window:
+        // - Tier 1 (Normal preaching, !has_biblical_intent && !scope.is_empty()):
+        //   ONLY retrieve candidates from `sermon_scope` (PPT/Keynote + Notes).
+        //   NEVER backfill from the global 31,103-verse Bible!
+        // - Tier 2 (Explicit biblical intent cue OR no sermon scope loaded):
+        //   Prioritize `sermon_scope`, then unlock full RVR1960.kfb (31,103 verses).
         let effective_clause =
             kf_engine::extract_intent_clause(&norm_rolling).unwrap_or(&norm_rolling);
         let tokens = kf_bible::normalize::tokenize_spanish(effective_clause);
@@ -1297,7 +1291,7 @@ fn process_transcript_with_graph_rag(
         } else {
             Vec::new()
         };
-        if top_ids.len() < 5 {
+        if (scope.is_empty() || has_biblical_intent) && top_ids.len() < 5 {
             for cand in bible.retrieve_top_candidates_in_scope(&tokens, None, 5) {
                 if !top_ids.iter().any(|(vid, _, _)| *vid == cand.0) {
                     top_ids.push(cand);
@@ -1431,7 +1425,9 @@ fn process_transcript_with_graph_rag(
             // Strict Grounding Gate: ONLY accept a verse suggested by Gemma if:
             // 1. It parses & resolves cleanly in RVR1960.kfb (short range <= 4 verses), AND
             // 2. At least one verse ID is in our verified Top-5 FST/CSR candidates (0 hallucinations!), AND
-            // 3. Either explicit biblical intent was spoken or >= 3 content words matched.
+            // 3. Either explicit biblical intent was spoken or >= 3 content words matched, AND
+            // 4. When !has_biblical_intent and sermon_scope is loaded, it MUST be inside sermon_scope!
+            let scope_locked = !ctx.has_biblical_intent && !eng.sermon_scope().is_empty();
             let grounded = kf_bible::parse_spanish_reference(&reference)
                 .and_then(|pr| bible.resolve_reference(&pr).ok())
                 .filter(|&(s, e)| {
@@ -1439,6 +1435,7 @@ fn process_transcript_with_graph_rag(
                         && (e - s) <= 4
                         && (ctx.has_biblical_intent || top_hits >= 3)
                         && (s..=e).any(|vid| verified_candidate_ids.contains(&vid))
+                        && (!scope_locked || (s..=e).any(|vid| eng.sermon_scope().contains(&vid)))
                 });
             let Some((s, e)) = grounded else {
                 eprintln!("[kf-llm-router] rejected ungrounded ref={reference:?}");
@@ -2219,6 +2216,39 @@ mod tests {
             .unwrap();
         println!("F) Voice 'adelante' -> scene {} -> {}", adv.scene_before, adv.scene_after);
         assert_eq!(adv.scene_after, adv.scene_before + 1);
+
+        // G. Strict 2-Tier Scope Lock: unindexed verse (Santiago 3:2) WITHOUT biblical intent cue
+        //    MUST be blocked (deltas empty) because it is neither in Keynote nor in Notes!
+        let blocked = session
+            .ingest_transcript(
+                "todos ofendemos muchas veces si alguno no ofende en palabra este es varon perfecto"
+                    .to_string(),
+                0.95,
+                40_000,
+            )
+            .unwrap();
+        println!("G) Out-of-scope WITHOUT intent cue -> {:?} {:?}", blocked.reason, blocked.deltas);
+        assert!(
+            blocked.deltas.is_empty(),
+            "Out-of-scope verse MUST be blocked without explicit biblical intent cue, got {:?}",
+            blocked
+        );
+
+        // H. Explicit biblical intent cue ("la escritura nos habla...") UNLOCKS full 31k Bible!
+        let unlocked = session
+            .ingest_transcript(
+                "la escritura nos habla que todos ofendemos muchas veces si alguno no ofende en palabra este es varon perfecto"
+                    .to_string(),
+                0.95,
+                50_000,
+            )
+            .unwrap();
+        println!("H) Out-of-scope WITH 'la escritura nos habla' -> {:?} {:?}", unlocked.reason, unlocked.deltas);
+        assert!(
+            matches!(unlocked.deltas.first(), Some(FfiStageDelta::ShowPassage { .. })),
+            "Expected full-Bible unlock with 'la escritura nos habla', got {:?}",
+            unlocked
+        );
 
         let _ = session.stop_llm_router();
     }
