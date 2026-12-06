@@ -146,19 +146,34 @@ fn resolve_default_kfb_path() -> PathBuf {
     }
 }
 
-/// Resolves Whisper STT model (`ggml-base.bin`) in portable order:
-/// 1. Next to the executable (`./models/ggml-base.bin`) — bundled by the Windows/macOS installer!
-/// 2. User data directory (`~/.kerygmaflow/models/ggml-base.bin`).
+/// Resolves the best installed Whisper STT model in priority order:
+/// `ggml-large-v3-turbo-q5_0.bin` -> `ggml-large-v3-turbo.bin` -> `ggml-small.bin` -> `ggml-base.bin`
+/// checking portable `./models/` next to the executable first, then `~/.kerygmaflow/models/`.
 fn resolve_default_whisper_path() -> PathBuf {
+    const CANDIDATES: &[&str] = &[
+        "ggml-large-v3-turbo-q5_0.bin",
+        "ggml-large-v3-turbo.bin",
+        "ggml-small.bin",
+        "ggml-base.bin",
+    ];
+    let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let portable = dir.join("models").join("ggml-base.bin");
-            if portable.exists() {
-                return portable;
+            dirs.push(dir.join("models"));
+        }
+    }
+    let user_models = home_dir().join(".kerygmaflow").join("models");
+    dirs.push(user_models.clone());
+
+    for name in CANDIDATES {
+        for dir in &dirs {
+            let candidate = dir.join(name);
+            if candidate.exists() {
+                return candidate;
             }
         }
     }
-    home_dir().join(".kerygmaflow").join("models").join("ggml-base.bin")
+    user_models.join("ggml-base.bin")
 }
 
 fn resolve_default_gemma_path() -> PathBuf {

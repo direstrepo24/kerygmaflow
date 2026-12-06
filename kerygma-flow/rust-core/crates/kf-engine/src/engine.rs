@@ -962,13 +962,17 @@ fn detect_voice_nav_command(norm_text: &str) -> Option<VoiceNavCommand> {
     if RETURN_CMDS.iter().any(|c| norm_text.contains(c)) {
         return Some(VoiceNavCommand::ReturnToSlide);
     }
+    // Single-word nav triggers ("adelante", "siguiente", "atras", "anterior") ONLY fire
+    // when the utterance is short (<= 3 words) so normal preaching sentences like
+    // "Para salir adelante, no para salir de esa condición" NEVER jump slides!
+    let short_utterance = norm_text.split_whitespace().count() <= 3;
     if PREV_PHRASES.iter().any(|c| norm_text.contains(c))
-        || PREV_WORDS.iter().any(|w| contains_word(norm_text, w))
+        || (short_utterance && PREV_WORDS.iter().any(|w| contains_word(norm_text, w)))
     {
         return Some(VoiceNavCommand::PrevSlide);
     }
     if NEXT_PHRASES.iter().any(|c| norm_text.contains(c))
-        || NEXT_WORDS.iter().any(|w| contains_word(norm_text, w))
+        || (short_utterance && NEXT_WORDS.iter().any(|w| contains_word(norm_text, w)))
     {
         return Some(VoiceNavCommand::NextSlide);
     }
@@ -1438,5 +1442,13 @@ mod tests {
         // Casual speech without intent trigger does NOT accidentally jump slides!
         let casual = engine.ingest_transcript("hoy hace buen clima en la ciudad", 0.95, 10_000);
         assert_eq!(casual.reason, DecisionReason::NoMatch);
+
+        // Long sentence containing "adelante" MUST NOT accidentally advance slides!
+        let salir_adelante = engine.ingest_transcript(
+            "Para salir adelante, no para salir de esa condición económica",
+            0.95,
+            15_000,
+        );
+        assert_eq!(salir_adelante.reason, DecisionReason::NoMatch);
     }
 }

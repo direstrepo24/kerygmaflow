@@ -1276,15 +1276,16 @@ fn process_transcript_with_graph_rag(
             })
             .unwrap_or_default();
 
-        let active_passage_ref = eng
+        let _active_passage_ref = eng
             .active_passage()
             .map(|(s, e)| format_range_label(&bible, s, e));
 
-        // Strict 2-Tier Graph-RAG Scope Lock over the 8-second rolling window:
-        // - Tier 1 (Normal preaching, !has_biblical_intent && !scope.is_empty()):
+        // Strict 2-Tier Graph-RAG Scope Lock over the 12-second rolling window:
+        // - Tier 1 (Normal preaching, !has_biblical_intent):
         //   ONLY retrieve candidates from `sermon_scope` (PPT/Keynote + Notes).
-        //   NEVER backfill from the global 31,103-verse Bible!
-        // - Tier 2 (Explicit biblical intent cue OR no sermon scope loaded):
+        //   NEVER query the global 31,103-verse Bible without an explicit biblical intent cue,
+        //   even if `sermon_scope` is empty (e.g. image-only slides with no Notes loaded)!
+        // - Tier 2 (Explicit biblical intent cue: "la Escritura dice", "la palabra de Dios dice", ...):
         //   Prioritize `sermon_scope`, then unlock full RVR1960.kfb (31,103 verses).
         let effective_clause =
             kf_engine::extract_intent_clause(&norm_rolling).unwrap_or(&norm_rolling);
@@ -1295,7 +1296,7 @@ fn process_transcript_with_graph_rag(
         } else {
             Vec::new()
         };
-        if (scope.is_empty() || has_biblical_intent) && top_ids.len() < 5 {
+        if has_biblical_intent && top_ids.len() < 5 {
             for cand in bible.retrieve_top_candidates_in_scope(&tokens, None, 5) {
                 if !top_ids.iter().any(|(vid, _, _)| *vid == cand.0) {
                     top_ids.push(cand);
@@ -1347,12 +1348,12 @@ fn process_transcript_with_graph_rag(
                 .filter(|t| t.len() >= 4 && nxt_toks.iter().any(|nt| nt == *t))
                 .count()
         };
-        // Never wake Gemma just to dismiss an active verse: returning to the slide is strictly
-        // controlled by explicit voice commands ("volvamos a la diapositiva", "adelante") or UI click.
+        // Never wake Gemma for slide navigation or verse dismissal: both are 100% explicit
+        // via deterministic voice commands ("adelante", "volvamos a la diapositiva") or UI click.
+        // Gemma is strictly a calm, grounded Scripture Idea Copilot!
         let has_real_signal = has_biblical_intent
             || top_hits >= 3
-            || strong_sermon_idea
-            || next_slide_overlap >= 2;
+            || strong_sermon_idea;
         if !has_real_signal {
             return Some(tr);
         }
@@ -1414,21 +1415,13 @@ fn process_transcript_with_graph_rag(
 
     let bible = bible_lock.read().ok()?;
     let mut eng = engine_arc.lock().ok()?;
-    let cur = eng.current_scene();
+    let _cur = eng.current_scene();
     let routed_trace = match action {
-        RouterAction::NextSlide => {
-            if ((cur + 1) as usize) < eng.sermon().scenes.len() {
-                eng.manual_jump(cur + 1, ts_ms)
-            } else {
-                None
-            }
-        }
-        RouterAction::PrevSlide => {
-            if cur > 0 {
-                eng.manual_jump(cur - 1, ts_ms)
-            } else {
-                None
-            }
+        RouterAction::NextSlide | RouterAction::PrevSlide => {
+            // Slide navigation is 100% explicit (short voice command "adelante"/"atrás" or UI click).
+            // Never let the 1B LLM jump slides autonomously (e.g. when introducing Slide 1's title!).
+            eprintln!("[kf-llm-router] suppressed autonomous slide nav={action:?} (explicit voice/UI only)");
+            None
         }
         RouterAction::ReturnToSlide => {
             // Returning to the slide is 100% explicit via deterministic voice commands
